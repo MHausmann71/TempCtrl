@@ -1,0 +1,13 @@
+initial_mode: STANDBY
+opmodes: [STANDBY, HEATING, SETTINGS, ERROR]
+
+workers:
+  #            STANDBY  HEATING  SETTINGS  ERROR
+  temperature: [1,      1,       0,        0]
+  heating:     [0,      1,       0,        0]
+
+transitions:
+  #             STANDBY  HEATING  SETTINGS  ERROR
+  BUTTON_START: [HEATING, null,    null,     null]
+  BUTTON_STOP:  [null,    STANDBY, null,     null]
+  TEMP_LIMIT:   [null,    ERROR,   null,     null]
