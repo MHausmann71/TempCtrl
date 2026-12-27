@@ -1,0 +1,7 @@
+outputs:
+  OUT1: {type: relay, relay_number: 1, gpio: 17}
+  OUT2: {type: relay, relay_number: 2, gpio: 4}
+  OUT3: {type: gpio, gpio: 12}
+  OUT4: {type: gpio, gpio: 16}
+  OUT5: {type: gpio, gpio: 20}
+  OUT6: {type: gpio, gpio: 21}

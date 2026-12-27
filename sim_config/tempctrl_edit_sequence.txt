@@ -1,0 +1,54 @@
+# TempCtrl simulation: complete edit sequence
+# 1) long click enters editor
+# 2) CW detent adjusts setpoint
+# 3) double click toggles to hysteresis
+# 4) CCW detent adjusts hysteresis
+# 5) single click saves active field
+# 6) long click exits editor
+
+RESOLUTION 500us
+
+GPIO13 INPUT
+GPIO19 INPUT
+GPIO26 INPUT
+
+DEFAULT GPIO13 1
+DEFAULT GPIO19 0
+DEFAULT GPIO26 0
+
+TIMING
+# long click
+3.000, GPIO26, 1
+6.500, GPIO26, 0
+
+# rotary CW pattern
+7.000, GPIO13, 1
+7.100, GPIO13, 0
+7.200, GPIO13, 1
+8.000, GPIO19, 1
+8.100, GPIO19, 0
+8.200, GPIO19, 1
+
+# double click
+9.000, GPIO26, 1
+9.100, GPIO26, 0
+9.300, GPIO26, 1
+9.400, GPIO26, 0
+
+# rotary CCW pattern
+10.000, GPIO19, 0
+10.100, GPIO19, 1
+10.200, GPIO19, 0
+10.500, GPIO13, 0
+10.600, GPIO13, 1
+10.700, GPIO13, 0
+
+# single click (emits after doubleclick timeout)
+11.500, GPIO26, 1
+11.600, GPIO26, 0
+
+# long click to exit editor
+18.000, GPIO26, 1
+21.500, GPIO26, 0
+
+LOOP 24.000
