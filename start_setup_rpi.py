@@ -1,5 +1,5 @@
 #!/home/pi/.venv/bin/python -B
-"""Run the S.Config demo on the Pi's OLED and encoder, with simulated sensors."""
+"""Run S.Config with isolated demo data or real sensors and device settings. Outputs stay disabled."""
 
 import argparse
 from contextlib import ExitStack
@@ -15,26 +15,16 @@ sys.path.append("/usr/lib/python3/dist-packages")  # System PyYAML on heater.
 
 from DisplayLibrary.MDOB128064V2V.ssd1306_backend import SSD1306Backend
 from periphery import I2C
-from Tools.Buttons.ButtonHandler import ButtonHandler
-from Tools.RotarySwitch.RotarySwitch import RotarySwitch
 from tempctrl import setup_sconfig_demo as demo
 from tempctrl import tctrlmain as tc
 
 
-def make_button(queue, active_high):
-    handler = ButtonHandler(queue2Main=queue, scanRate_ms=5)
-    handler.add_button(
-        name="EncoderButton", gpio="GPIO26", polarity=active_high,
-        debounce_ms=30, doubleclick_ms=500, longclick_ms=1000, extralongclick_ms=2000,
-    )
-    return handler
-
-
 def test_button(active_high, seconds):
     events = Queue()
-    handler = make_button(events, active_high)
+    config = tc.load_button_config(active_high=active_high)
+    handler = tc.make_button(events, config)
     pin = handler.buttons[0].gpio
-    print("GPIO26: kurz druecken und loslassen. Ende mit Strg+C.", flush=True)
+    print(f"{config.gpio}: kurz druecken und loslassen. Ende mit Strg+C.", flush=True)
     previous = None
     deadline = None if seconds is None else time.monotonic() + seconds
     try:
@@ -42,7 +32,7 @@ def test_button(active_high, seconds):
         while deadline is None or time.monotonic() < deadline:
             level = pin.read()
             if level != previous:
-                print("GPIO26:", "HIGH" if level else "LOW", flush=True)
+                print(f"{config.gpio}:", "HIGH" if level else "LOW", flush=True)
                 previous = level
             while not events.empty():
                 print("ButtonHandler:", events.get_nowait(), flush=True)
@@ -52,33 +42,82 @@ def test_button(active_high, seconds):
         pin.close()
 
 
-def run_demo(active_high, seconds):
+def build_device_setup(stack, bus_path, oled, adapter):
+    """Use physical sensor IDs and measurements. Never energize outputs during commissioning."""
+    from threading import Lock
+    from Tools.check_platform.check_platform import is_raspberry_pi
+
+    if not is_raspberry_pi():
+        raise RuntimeError("Device setup requires a Raspberry Pi.")
+    from OneWire.ds18b20.ds18b20 import DS18B20
+    from OneWire.ds2482_100.onewire import OneWireDeviceId
+    from OneWire.ds2482_100.ds2482 import DS2482
+    from tempctrl.rpi_display_sensor_test import close_master, measure, select_sensor
+
+    master = DS2482(device=bus_path)
+    stack.callback(close_master, master)
+    if not master.reset() or not master.set_configuration(active_pullup=True):
+        raise RuntimeError(f"DS2482 init failed: {master.i2cError}")
+    lock = Lock()
+    sensors = {}
+
+    def discover():
+        with lock:
+            if not master.search_rom():
+                raise RuntimeError(f"1-Wire search failed: {master.searchError}")
+            found = {}
+            for raw_id in master.device_ids:
+                rom = OneWireDeviceId(raw_id)
+                if rom.family_code == DS18B20.FAMILY_CODE:
+                    found[f"{rom.raw_id:016X}"] = select_sensor(master, rom.raw_id)
+            sensors.clear()
+            sensors.update(found)
+            return list(found)
+
+    def read(sensor_id):
+        with lock:
+            temperature, _status = measure(sensors[sensor_id])
+            return temperature
+
+    return tc.TempCtrlApp(
+        display=tc.build_display(backend=oled),
+        input_adapter=adapter,
+        discover_sensor_ids=discover,
+        read_initial_values=lambda ids: {sensor_id: read(sensor_id) for sensor_id in ids},
+        read_setup_sensor_value=read,
+        apply_output_levels=lambda levels: print("Outputs disabled:", levels, flush=True),
+    )
+
+
+def run_setup(active_high, seconds, *, device_setup):
+    bus_path = tc.device_i2c_bus()
     with ExitStack() as stack:
-        bus = I2C("/dev/i2c-1")
+        bus = I2C(bus_path)
         stack.callback(bus.close)
         oled = SSD1306Backend(bus)
         stack.callback(oled.display_off)
-        # Reuse the demo's display layout and event loop for this process only.
-        tc.WindowDisplayBackend = lambda **kwargs: oled
-        demo.make_hardware_input_adapter = lambda: tc.QueueInputAdapter(
-            rotary_factory=lambda q: RotarySwitch(A="GPIO13", B="GPIO19", Queue2Main=q),
-            button_factory=lambda q: make_button(q, active_high),
-        )
-        app = demo.build_demo_app()
-        print("S.Config: Warnung mit kurzem Klick bestaetigen. Ende mit Strg+C.", flush=True)
+        adapter = tc.make_hardware_input_adapter(simulation=False, active_high=active_high)
+        if device_setup:
+            print("Device setup:", tc.device_settings_path(), "(outputs disabled)", flush=True)
+            app = build_device_setup(stack, bus_path, oled, adapter)
+        else:
+            app = demo.build_demo_app(input_adapter=adapter, backend=oled)
+            print("S.Config demo: simulated sensors, no device settings.", flush=True)
         app.run(runtime_seconds=seconds)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--button-test", action="store_true", help="show GPIO26 levels and button events")
-    parser.add_argument("--active-high", action="store_true", help="use a button that connects to HIGH when pressed")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--device-setup", action="store_true", help="use real sensors and persistent device settings, outputs disabled")
+    modes.add_argument("--button-test", action="store_true", help="show configured GPIO levels and button events")
+    parser.add_argument("--active-high", action="store_true", default=None, help="override the configured polarity for this run")
     parser.add_argument("--seconds", type=float, help="stop automatically after this many seconds")
     args = parser.parse_args()
     try:
         if args.button_test:
             test_button(args.active_high, args.seconds)
         else:
-            run_demo(args.active_high, args.seconds)
+            run_setup(args.active_high, args.seconds, device_setup=args.device_setup)
     except KeyboardInterrupt:
         pass

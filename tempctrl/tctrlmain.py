@@ -6,6 +6,8 @@ import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from decimal import ROUND_CEILING
+from decimal import ROUND_FLOOR
 from decimal import ROUND_HALF_UP
 from datetime import datetime
 import logging
@@ -38,7 +40,19 @@ SCREEN_BASIC_SETTINGS = "Basic Settings"
 SCREEN_DISPLAY_ERROR = "Display Error"
 FIELD_SETPOINT = "setpoint"
 FIELD_HYSTERESIS = "hysteresis"
+FIELD_PROTECTION = "protection"
+FIELD_SENSOR_CONFIG = "__sensor_config__"
+FIELD_SETPOINT_CONFIRMED = "__setpoint_confirmed__"
+FIELD_SENSOR_CONFIG_AND_SETPOINT_CONFIRMED = "__sensor_config_and_setpoint_confirmed__"
 SCREEN_SETUP_ACCESS = "Setup Access"
+SETPOINT_GRID_STEP = Decimal("0.5")
+LIMIT_STEP = Decimal("0.1")
+SETPOINT_LIMIT_MIN = -55.0
+SETPOINT_LIMIT_MAX = 125.0
+HYSTERESIS_LIMIT_MIN = 0.5
+HYSTERESIS_LIMIT_MAX = 20.0
+PROTECTION_PUBLIC = "Public"
+PROTECTION_PROTECTED = "Protected"
 
 BUTTON_CLICK = 1
 BUTTON_DOUBLE_CLICK = 2
@@ -58,9 +72,10 @@ class SensorConfig:
     mode: str
     threshold: float
     hysteresis: float
+    protection: str = PROTECTION_PROTECTED
     setpoint_min: float = -40.0
     setpoint_max: float = 80.0
-    hysteresis_min: float = 0.0
+    hysteresis_min: float = HYSTERESIS_LIMIT_MIN
     hysteresis_max: float = 20.0
 
 
@@ -71,6 +86,7 @@ class AppConfig:
     setup_code_enabled: bool = True
     setup_code: str = "1234"
     ignored_sensor_outputs: dict[str, str] = field(default_factory=dict)
+    setpoint_confirmed: dict[str, bool] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -159,7 +175,7 @@ class OutputChoice:
     display_label: str
 
 
-NO_OUTPUT_AVAILABLE_LABEL = "Kein Ausgang frei"
+NO_OUTPUT_AVAILABLE_LABEL = "No output available"
 
 
 @dataclass(frozen=True)
@@ -176,6 +192,21 @@ class SetupSensorEntry:
 class SetupMeasurementResult:
     sensor_id: str
     temperature: float | None
+
+
+@dataclass(frozen=False)
+class SetupSensorDraft:
+    sensor_id: str
+    name: str | None = None
+    output_id: str | None = None
+    mode: str | None = None
+    protection: str | None = None
+    setpoint_min: float = -40.0
+    setpoint_max: float = 80.0
+    hysteresis_min: float = HYSTERESIS_LIMIT_MIN
+    hysteresis_max: float = 5.0
+    hysteresis: float = 1.0
+    paused_limit_step: int | None = None
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -207,7 +238,7 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 
 
 class AppSettingsStore:
-    """Persist room name and setup access settings in a small YAML file."""
+    """Read YAML with unique keys and publish settings atomically."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -250,6 +281,147 @@ class AppSettingsStore:
         data = self.load()
         data["room_name"] = room_name
         self.save(data)
+
+    def update_sensor_value(self, sensor_id: str, field: str, value: object) -> None:
+        data = self.load()
+        sensors_data = data.get("sensors")
+        if not isinstance(sensors_data, dict):
+            sensors_data = {}
+        sensor_data = sensors_data.get(sensor_id)
+        if not isinstance(sensor_data, dict):
+            sensor_data = {}
+        if field == FIELD_SENSOR_CONFIG:
+            if not isinstance(value, dict):
+                raise ValueError("Sensor configuration payload must be a mapping.")
+            sensor_data.update(value)
+            sensors_data[sensor_id] = sensor_data
+            data["sensors"] = sensors_data
+            self.save(data)
+            return
+        if field == FIELD_SENSOR_CONFIG_AND_SETPOINT_CONFIRMED:
+            if not isinstance(value, dict):
+                raise ValueError("Sensor configuration payload must be a mapping.")
+            sensor_payload = value.get("sensor")
+            confirmed_payload = value.get("setpoint_confirmed")
+            if not isinstance(sensor_payload, dict):
+                raise ValueError("Sensor configuration payload must include 'sensor' mapping.")
+            if not isinstance(confirmed_payload, bool):
+                raise ValueError("Sensor configuration payload must include boolean 'setpoint_confirmed'.")
+            sensor_data.update(sensor_payload)
+            sensors_data[sensor_id] = sensor_data
+            data["sensors"] = sensors_data
+            confirmed = data.get("setpoint_confirmed")
+            if not isinstance(confirmed, dict):
+                confirmed = {}
+            confirmed[sensor_id] = confirmed_payload
+            data["setpoint_confirmed"] = confirmed
+            self.save(data)
+            return
+        if field == FIELD_SETPOINT:
+            sensor_data["threshold"] = float(value)
+            confirmed = data.get("setpoint_confirmed")
+            if not isinstance(confirmed, dict):
+                confirmed = {}
+            confirmed[sensor_id] = True
+            data["setpoint_confirmed"] = confirmed
+        elif field == FIELD_HYSTERESIS:
+            sensor_data["hysteresis"] = float(value)
+        elif field == FIELD_PROTECTION:
+            sensor_data["protection"] = _normalize_protection(value)
+        elif field == FIELD_SETPOINT_CONFIRMED:
+            confirmed = data.get("setpoint_confirmed")
+            if not isinstance(confirmed, dict):
+                confirmed = {}
+            confirmed[sensor_id] = bool(value)
+            data["setpoint_confirmed"] = confirmed
+            self.save(data)
+            return
+        else:
+            raise ValueError(f"Unknown settings field: {field!r}")
+        sensors_data[sensor_id] = sensor_data
+        data["sensors"] = sensors_data
+        self.save(data)
+
+
+def device_settings_path() -> Path:
+    return Path.home() / ".config" / "TempCtrl" / "tempctrl_app_setup.yaml"
+
+
+class DeviceSettingsStore(AppSettingsStore):
+    """Complete device settings, independent of the program and simulation fixtures."""
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        super().__init__(path if path is not None else device_settings_path())
+
+    def load_config(self) -> AppConfig:
+        data = self.load()
+        if any(key in data for key in ("button", "outputs", "rotary", "display")):
+            raise ValueError("Hardware settings belong in config/hardware.yaml.")
+        if "setpoint_confirmed" in data:
+            raise ValueError("Put setpoint_confirmed inside each device sensor.")
+        known = {"room_name", "setup_code_enabled", "setup_code", "sensors", "ignored_sensor_outputs"}
+        unknown = set(data) - known
+        if unknown:
+            raise ValueError(f"Unknown device setting: {next(iter(unknown))!r}")
+        raw_sensors = data.get("sensors", {})
+        ignored = data.get("ignored_sensor_outputs", {})
+        if not isinstance(raw_sensors, dict) or not isinstance(ignored, dict):
+            raise ValueError("Invalid sensor mappings.")
+        sensors = {}
+        confirmed = {}
+        for sensor_id, raw in raw_sensors.items():
+            if not isinstance(sensor_id, str) or not sensor_id.strip() or not isinstance(raw, dict):
+                raise ValueError("Invalid sensor ID or configuration.")
+            values = dict(raw)
+            if "setpoint_confirmed" in values:
+                flag = values.pop("setpoint_confirmed")
+                if not isinstance(flag, bool):
+                    raise ValueError("Invalid setpoint confirmation.")
+                confirmed[sensor_id] = flag
+            try:
+                sensor = SensorConfig(sensor_id=sensor_id, **values)
+            except TypeError as error:
+                raise ValueError(f"Invalid settings for sensor {sensor_id}.") from error
+            if not isinstance(sensor.name, str) or not sensor.name.strip() or sensor.mode not in (HEATING, COOLING):
+                raise ValueError(f"Invalid name or mode for {sensor_id}.")
+            if not isinstance(sensor.protection, str):
+                raise ValueError(f"Invalid protection for {sensor_id}.")
+            numbers = (sensor.threshold, sensor.hysteresis, sensor.setpoint_min, sensor.setpoint_max,
+                       sensor.hysteresis_min, sensor.hysteresis_max)
+            if any(type(n) not in (int, float) or not math.isfinite(n) for n in numbers):
+                raise ValueError(f"Invalid numeric setting for {sensor_id}.")
+            if not isinstance(sensor.output_id, str) or not sensor.output_id.strip():
+                raise ValueError(f"Invalid output for {sensor_id}.")
+            _setpoint_selectable_bounds(sensor.setpoint_min, sensor.setpoint_max)
+            if sensor.hysteresis_min > sensor.hysteresis_max:
+                raise ValueError(f"Invalid hysteresis range for {sensor_id}.")
+            sensors[sensor_id] = _normalize_sensor_config(sensor)
+        if any(not isinstance(key, str) or not key.strip() or not isinstance(value, str)
+               for key, value in ignored.items()):
+            raise ValueError("Invalid ignored sensor reservation.")
+        config = AppConfig(
+            room_name=data.get("room_name"),
+            setup_code_enabled=data.get("setup_code_enabled", True),
+            setup_code=data.get("setup_code", "1234"),
+            sensors=sensors,
+            ignored_sensor_outputs=ignored,
+            setpoint_confirmed=confirmed,
+        )
+        _validate_setup_access_settings(config)
+        _normalize_room_name_for_startup(config.room_name)
+        return config
+
+    def save(self, data: dict) -> None:
+        # The shared store passes confirmation updates separately. Publish both in one file.
+        data = dict(data)
+        data.setdefault("room_name", "")
+        data.setdefault("setup_code_enabled", True)
+        data.setdefault("setup_code", "1234")
+        data.setdefault("ignored_sensor_outputs", {})
+        sensors = data.setdefault("sensors", {})
+        for sensor_id, confirmed in data.pop("setpoint_confirmed", {}).items():
+            sensors[sensor_id]["setpoint_confirmed"] = confirmed
+        super().save(data)
 
 
 class OutputAssignmentRules:
@@ -884,14 +1056,18 @@ class SensorSettings:
     def __init__(
         self,
         config: AppConfig,
-        persist: Callable[[str, str, float], None] | None = None,
+        persist: Callable[[str, str, object], None] | None = None,
         persist_room_name: Callable[[str], None] | None = None,
     ) -> None:
         self._room_name = config.room_name
-        self._sensors = dict(config.sensors)
+        self._sensors = {
+            sensor_id: _normalize_sensor_config(sensor_cfg)
+            for sensor_id, sensor_cfg in config.sensors.items()
+        }
         self._setup_code_enabled = config.setup_code_enabled
         self._setup_code = config.setup_code
         self._ignored_sensor_outputs = dict(config.ignored_sensor_outputs)
+        self._setpoint_confirmed = dict(config.setpoint_confirmed)
         self._persist = persist
         self._persist_room_name = persist_room_name
         self._lock = Lock()
@@ -904,6 +1080,7 @@ class SensorSettings:
                 setup_code_enabled=self._setup_code_enabled,
                 setup_code=self._setup_code,
                 ignored_sensor_outputs=self._ignored_sensor_outputs.copy(),
+                setpoint_confirmed=self._setpoint_confirmed.copy(),
             )
 
     def get(self, sensor_id: str) -> SensorConfig:
@@ -920,25 +1097,155 @@ class SensorSettings:
             self._room_name = normalized
             return normalized
 
-    def save(self, sensor_id: str, field: str, value: float) -> float:
+    def save(self, sensor_id: str, field: str, value: object) -> float | str:
+        with self._lock:
+            config = self._sensors[sensor_id]
+            if field == FIELD_SETPOINT:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError("The setting must be a finite number.")
+                minimum, maximum = config.setpoint_min, config.setpoint_max
+                attribute = "threshold"
+                committed = _normalize_setpoint_candidate(value, minimum, maximum)
+            elif field == FIELD_HYSTERESIS:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError("The setting must be a finite number.")
+                minimum, maximum = config.hysteresis_min, config.hysteresis_max
+                attribute = "hysteresis"
+                committed = _step_with_bounds(value, 0, minimum, maximum)
+            elif field == FIELD_PROTECTION:
+                attribute = "protection"
+                committed = _normalize_protection(value)
+            else:
+                raise ValueError(f"Unknown settings field: {field!r}")
+            updated = replace(config, **{attribute: committed})
+            if self._persist is not None:
+                self._persist(sensor_id, field, committed)
+            if field == FIELD_SETPOINT:
+                self._setpoint_confirmed[sensor_id] = True
+            self._sensors[sensor_id] = updated
+            return committed
+
+    def rename_sensor(self, sensor_id: str, name: str) -> None:
+        with self._lock:
+            updated = replace(self._sensors[sensor_id], name=name)
+            if self._persist is not None:
+                self._persist(sensor_id, FIELD_SENSOR_CONFIG, {"name": name})
+            self._sensors[sensor_id] = updated
+
+    def save_public_setpoint(self, sensor_id: str, value: float) -> float | None:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError("The setting must be a finite number.")
         with self._lock:
             config = self._sensors[sensor_id]
-            if field == FIELD_SETPOINT:
-                minimum, maximum = config.setpoint_min, config.setpoint_max
-                attribute = "threshold"
-            elif field == FIELD_HYSTERESIS:
-                minimum, maximum = config.hysteresis_min, config.hysteresis_max
-                attribute = "hysteresis"
-            else:
-                raise ValueError(f"Unknown settings field: {field!r}")
-            committed = _step_with_bounds(value, 0, minimum, maximum)
-            updated = replace(config, **{attribute: committed})
+            if _normalize_protection(config.protection) != PROTECTION_PUBLIC:
+                return None
+            committed = _normalize_setpoint_candidate(value, config.setpoint_min, config.setpoint_max)
+            updated = replace(config, threshold=committed)
             if self._persist is not None:
-                self._persist(sensor_id, field, committed)
+                self._persist(sensor_id, FIELD_SETPOINT, committed)
+            self._setpoint_confirmed[sensor_id] = True
             self._sensors[sensor_id] = updated
             return committed
+
+    def is_setpoint_confirmed(self, sensor_id: str) -> bool:
+        with self._lock:
+            config = self._sensors.get(sensor_id)
+            if config is None:
+                return False
+            return self._is_setpoint_confirmed_unlocked(sensor_id, config)
+
+    def _is_setpoint_confirmed_unlocked(self, sensor_id: str, config: SensorConfig) -> bool:
+        explicit = self._setpoint_confirmed.get(sensor_id)
+        if explicit is False:
+            return False
+        try:
+            lower, upper = _setpoint_selectable_bounds(config.setpoint_min, config.setpoint_max)
+        except ValueError:
+            return False
+        normalized = _normalize_setpoint_candidate(config.threshold, config.setpoint_min, config.setpoint_max)
+        grid_valid = abs(config.threshold - normalized) <= 1e-9
+        in_range = (config.threshold >= lower - 1e-9) and (config.threshold <= upper + 1e-9)
+        if explicit is True:
+            return grid_valid and in_range
+        return grid_valid and in_range
+
+    def save_limits(
+        self,
+        sensor_id: str,
+        *,
+        setpoint_min: float,
+        setpoint_max: float,
+        hysteresis_min: float,
+        hysteresis_max: float,
+        require_setpoint_reconfirmation: bool,
+    ) -> SensorConfig:
+        values = (setpoint_min, setpoint_max, hysteresis_min, hysteresis_max)
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in values):
+            raise ValueError("Limits must be finite numbers.")
+        if setpoint_min > setpoint_max:
+            raise ValueError("Setpoint min must not be greater than setpoint max.")
+        if hysteresis_min > hysteresis_max:
+            raise ValueError("Hyst. min must not be greater than hyst. max.")
+        if hysteresis_min < HYSTERESIS_LIMIT_MIN:
+            raise ValueError(f"Hyst. min must be at least {HYSTERESIS_LIMIT_MIN} C.")
+        _setpoint_selectable_bounds(setpoint_min, setpoint_max)
+        with self._lock:
+            config = self._sensors[sensor_id]
+            updated = replace(
+                config,
+                setpoint_min=float(setpoint_min),
+                setpoint_max=float(setpoint_max),
+                hysteresis_min=float(hysteresis_min),
+                hysteresis_max=float(hysteresis_max),
+                threshold=_normalize_setpoint_candidate(config.threshold, float(setpoint_min), float(setpoint_max)),
+                hysteresis=_clamp(config.hysteresis, float(hysteresis_min), float(hysteresis_max)),
+            )
+            threshold_changed = abs(updated.threshold - config.threshold) > 1e-9
+            if require_setpoint_reconfirmation and threshold_changed:
+                confirmed = False
+            else:
+                confirmed = self._is_setpoint_confirmed_unlocked(sensor_id, updated)
+            if self._persist is not None:
+                self._persist(
+                    sensor_id,
+                    FIELD_SENSOR_CONFIG_AND_SETPOINT_CONFIRMED,
+                    {
+                        "sensor": _sensor_to_persisted_dict(updated),
+                        "setpoint_confirmed": bool(confirmed),
+                    },
+                )
+            self._sensors[sensor_id] = updated
+            self._setpoint_confirmed[sensor_id] = bool(confirmed)
+            return updated
+
+    def ensure_sensor(
+        self,
+        sensor_config: SensorConfig,
+        *,
+        setpoint_confirmed: bool | None,
+    ) -> SensorConfig:
+        normalized = _normalize_sensor_config(sensor_config)
+        with self._lock:
+            if self._persist is not None:
+                if setpoint_confirmed is not None:
+                    self._persist(
+                        normalized.sensor_id,
+                        FIELD_SENSOR_CONFIG_AND_SETPOINT_CONFIRMED,
+                        {
+                            "sensor": _sensor_to_persisted_dict(normalized),
+                            "setpoint_confirmed": bool(setpoint_confirmed),
+                        },
+                    )
+                else:
+                    self._persist(
+                        normalized.sensor_id,
+                        FIELD_SENSOR_CONFIG,
+                        _sensor_to_persisted_dict(normalized),
+                    )
+            self._sensors[normalized.sensor_id] = normalized
+            if setpoint_confirmed is not None:
+                self._setpoint_confirmed[normalized.sensor_id] = bool(setpoint_confirmed)
+            return normalized
 
 
 class TempCtrlApp:
@@ -950,12 +1257,12 @@ class TempCtrlApp:
         display: Display,
         input_adapter: QueueInputAdapter,
         discover_sensor_ids: Callable[[], list[str]],
-        load_config: Callable[[], AppConfig],
+        load_config: Callable[[], AppConfig] | None = None,
         read_initial_values: Callable[[list[str]], dict[str, float | None]],
         apply_output_levels: Callable[[dict[str, int]], None],
         load_hardware_config: Callable[[], HardwareConfig] | None = None,
         read_setup_sensor_value: Callable[[str], float | None] | None = None,
-        save_sensor_config_value: Callable[[str, str, float], None] | None = None,
+        save_sensor_config_value: Callable[[str, str, object], None] | None = None,
         save_room_name: Callable[[str], None] | None = None,
         editor_small_font: Font | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -963,6 +1270,11 @@ class TempCtrlApp:
         self.display = display
         self.input_adapter = input_adapter
         self.discover_sensor_ids = discover_sensor_ids
+        if load_config is None:
+            store = DeviceSettingsStore()
+            load_config = store.load_config
+            save_sensor_config_value = store.update_sensor_value
+            save_room_name = store.update_room_name
         self.load_config = load_config
         self.read_initial_values = read_initial_values
         self.apply_output_levels = apply_output_levels
@@ -988,9 +1300,11 @@ class TempCtrlApp:
         self._running = False
         self._last_clock_label = ""
         self._edit_active_field: str = FIELD_SETPOINT
+        self._editor_context: str = "public"
         self._edit_sensor_index: int | None = None
         self._setpoint_draft = 0.0
         self._hysteresis_draft = 0.0
+        self._setpoint_confirmation_pending = False
         self._active_footer_editor: FooterTextEditor | None = None
         self._active_dialog: ModalMessageDialog | None = None
         self._footer_editor_result: str | None = None
@@ -1009,9 +1323,26 @@ class TempCtrlApp:
         self._setup_sensor_action_index: int | None = None
         self._setup_sensor_temps: dict[str, float | None] = {}
         self._setup_sensor_name_drafts: dict[str, str] = {}
+        self._setup_sensor_config_drafts: dict[str, SensorConfig] = {}
+        self._setup_new_sensor_drafts: dict[str, SetupSensorDraft] = {}
         self._setup_name_edit_sensor_id: str | None = None
+        self._setup_name_edit_return_to_setpoint = False
+        self._setup_new_sensor_target_id: str | None = None
+        self._setup_output_choices: tuple[OutputChoice, ...] = ()
+        self._setup_output_choice_index: int = 0
+        self._setup_mode_choice_index: int = 0
+        self._setup_protection_choice_index: int = 0
+        self._setup_limits_sensor_id: str | None = None
+        self._setup_limits_step_index: int = 0
+        self._setup_limits_new_sensor_flow: bool = False
+        self._error_retry_action: Callable[[], None] | None = None
+        self._error_cancel_action: Callable[[], None] | None = None
         self._setup_measurement_worker: SetupSensorMeasurementWorker | None = None
         self._setup_measurement_last_request_monotonic: float = 0.0
+        self._setup_preferred_sensor_id: str | None = None
+        self._startup_pending_setpoint_sensor_id: str | None = None
+        self._basic_focus_footer = False
+        self._basic_origin_sensor_id: str | None = None
         self._room_name_charset = (
             " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_/"
         )
@@ -1208,6 +1539,12 @@ class TempCtrlApp:
         no_active_sensors = bool(discovered_ids) and not active_discovered_ids
         ids_mismatch = active_discovered_set != active_saved_set
         room_name_missing = not room_name
+        pending_confirmation_ids = [
+            sensor_id
+            for sensor_id in active_discovered_ids
+            if sensor_id in config.sensors and not settings.is_setpoint_confirmed(sensor_id)
+        ]
+        setpoint_unconfirmed = bool(pending_confirmation_ids)
         reasons: list[str] = []
         if no_sensors:
             reasons.append("no_sensors")
@@ -1217,7 +1554,10 @@ class TempCtrlApp:
             reasons.append("ids_mismatch")
         if room_name_missing:
             reasons.append("room_name_missing")
+        if setpoint_unconfirmed:
+            reasons.append("setpoint_unconfirmed")
         if reasons:
+            self._startup_pending_setpoint_sensor_id = pending_confirmation_ids[0] if pending_confirmation_ids else None
             self._begin_setup_startup_flow(
                 reasons,
                 _startup_warning_message(
@@ -1225,9 +1565,11 @@ class TempCtrlApp:
                     no_active_sensors=no_active_sensors,
                     ids_mismatch=ids_mismatch,
                     room_name_missing=room_name_missing,
+                    setpoint_unconfirmed=setpoint_unconfirmed,
                 ),
             )
             return self.screen
+        self._startup_pending_setpoint_sensor_id = None
 
         try:
             measured_values = self.read_initial_values(active_discovered_ids)
@@ -1345,6 +1687,9 @@ class TempCtrlApp:
         return cleanup_errors
 
     def handle_event(self, event: AppEvent) -> None:
+        # Only the Default Screen assigns a separate action to an extra-long press.
+        if event.name == "extra_long_click" and self.screen != SCREEN_DEFAULT:
+            event = AppEvent("long_click")
         if self._active_dialog is not None:
             dialog_result = self._active_dialog.handle_event(event)
             if dialog_result.selected_action_id is not None:
@@ -1379,6 +1724,26 @@ class TempCtrlApp:
                 self._handle_setup_sensor_click()
                 self.render()
                 return
+            if event.name == "long_click":
+                if self._setup_sensor_action_index is not None:
+                    self._setup_sensor_action_index = None
+                    self.render()
+                    return
+                self._attempt_complete_setup_from_browser()
+                self.render()
+                return
+            return
+        if self.screen == SCREEN_SETUP_SENSORS and self._setup_phase == "setup_sensor_output_select":
+            self._handle_setup_output_select_event(event)
+            return
+        if self.screen == SCREEN_SETUP_SENSORS and self._setup_phase == "setup_sensor_mode_select":
+            self._handle_setup_mode_select_event(event)
+            return
+        if self.screen == SCREEN_SETUP_SENSORS and self._setup_phase == "setup_sensor_protection_select":
+            self._handle_setup_protection_select_event(event)
+            return
+        if self.screen == SCREEN_SETUP_SENSORS and self._setup_phase == "setup_sensor_limits_edit":
+            self._handle_setup_limits_edit_event(event)
             return
         if self.screen == SCREEN_DEFAULT:
             if event.name == "rotate" and event.payload in (1, -1):
@@ -1386,11 +1751,20 @@ class TempCtrlApp:
                 self.render()
                 return
             if event.name == "long_click":
-                self._enter_editor()
+                self._enter_public_editor()
                 return
             if event.name == "extra_long_click":
-                self._show_placeholder(SCREEN_BASIC_SETTINGS)
+                self._open_basic_settings()
                 return
+            return
+        if self.screen == SCREEN_BASIC_SETTINGS:
+            self._handle_basic_settings_event(event)
+            return
+        if self.screen == SCREEN_SETUP_ACCESS and self._setup_phase == "warning":
+            return
+        if self.screen == SCREEN_SETUP_ACCESS and self._setup_phase == "code_error":
+            return
+        if self.screen == SCREEN_SETUP_ACCESS and self._setup_phase == "room_save_error":
             return
         if self.screen == SCREEN_SETPOINT:
             self._handle_editor_event(event)
@@ -1403,8 +1777,10 @@ class TempCtrlApp:
             self._render_editor_screen()
         elif self.screen == SCREEN_DISPLAY_ERROR:
             self._render_display_error()
-        elif self.screen in {SCREEN_SETUP_SENSORS, SCREEN_BASIC_SETTINGS, SCREEN_SETUP_ACCESS}:
-            if self._setup_phase in {"code_entry", "room_name_entry"}:
+        elif self.screen == SCREEN_BASIC_SETTINGS:
+            self._render_basic_settings_screen()
+        elif self.screen in {SCREEN_SETUP_SENSORS, SCREEN_SETUP_ACCESS}:
+            if self._setup_phase in {"code_entry", "room_name_entry", "basic_code_entry"}:
                 self._render_setup_entry_screen()
             elif self._setup_phase == "setup_sensors_empty":
                 self._render_setup_sensors_empty_screen()
@@ -1412,6 +1788,16 @@ class TempCtrlApp:
                 self._render_setup_sensors_browser_screen()
             elif self._setup_phase == "setup_sensor_name_edit":
                 self._render_setup_sensor_name_editor_screen()
+            elif self._setup_phase in {
+                "setup_sensor_output_select",
+                "setup_sensor_mode_select",
+                "setup_sensor_protection_select",
+            }:
+                self._render_setup_new_sensor_choice_screen()
+            elif self._setup_phase == "setup_sensor_limits_edit":
+                self._render_setup_limits_editor_screen()
+            elif self._setup_phase == "setup_sensor_edit":
+                self._render_editor_screen()
             else:
                 self._render_not_implemented(self.screen)
         if self._active_footer_editor is not None:
@@ -1458,7 +1844,7 @@ class TempCtrlApp:
     def _begin_setup_startup_flow(self, reasons: list[str], warning_message: str) -> None:
         self._setup_warning_reasons = list(reasons)
         self._setup_phase = "warning"
-        self._setup_prompt = "Startwarnung bestaetigen"
+        self._setup_prompt = "Acknowledge startup warning."
         self.screen = SCREEN_SETUP_ACCESS
         self.show_modal_dialog(
             ModalMessageDialog.ok(
@@ -1468,10 +1854,8 @@ class TempCtrlApp:
         )
 
     def _handle_dialog_selection(self, selected_action_id: str) -> None:
-        del selected_action_id
         if self._setup_phase == "warning":
             self._active_dialog = None
-            self._dialog_result = None
             self._after_startup_warning_ack()
             return
         if self._setup_phase == "code_error":
@@ -1483,8 +1867,48 @@ class TempCtrlApp:
             self._active_dialog = None
             self._dialog_result = None
             self._setup_phase = "room_name_entry"
-            self._setup_prompt = "Speichern fehlgeschlagen.\nNochmal lang klicken."
+            self._setup_prompt = "Saving failed.\nLong-click to retry."
             return
+        if selected_action_id == "retry":
+            retry_action = self._error_retry_action
+            self._active_dialog = None
+            self._error_retry_action = None
+            self._error_cancel_action = None
+            if retry_action is not None:
+                retry_action()
+            return
+        if selected_action_id == "cancel":
+            cancel_action = self._error_cancel_action
+            self._active_dialog = None
+            self._error_retry_action = None
+            self._error_cancel_action = None
+            if cancel_action is not None:
+                cancel_action()
+            return
+        self._active_dialog = None
+        self._error_retry_action = None
+        self._error_cancel_action = None
+
+    def _show_retry_cancel_error(
+        self,
+        *,
+        message: str,
+        retry_action: Callable[[], None],
+        cancel_action: Callable[[], None] | None = None,
+    ) -> None:
+        self._error_retry_action = retry_action
+        self._error_cancel_action = cancel_action
+        self.show_modal_dialog(
+            ModalMessageDialog(
+                category="Error",
+                message=message,
+                actions=(
+                    DialogAction(action_id="retry", label="Retry"),
+                    DialogAction(action_id="cancel", label="Cancel"),
+                ),
+                initial_action_id="retry",
+            )
+        )
 
     def _after_startup_warning_ack(self) -> None:
         config = self.settings.snapshot() if self.settings is not None else None
@@ -1510,19 +1934,20 @@ class TempCtrlApp:
             )
         self._setup_phase = "code_entry"
         self.screen = SCREEN_SETUP_ACCESS
-        self._setup_prompt = "Setup-Code eingeben"
+        self._setup_prompt = "Enter setup code"
         if show_hint:
-            self._setup_prompt = "Setup-Code eingeben\n4 Ziffern noetig."
+            self._setup_prompt = "Enter setup code\n4 digits required."
 
     def _continue_after_code_bypass(self, room_name: str) -> None:
         if room_name:
-            self._open_setup_sensors_from_discovery()
+            self._open_setup_sensors_from_discovery(preferred_sensor_id=self._startup_pending_setpoint_sensor_id)
             return
         self._open_room_name_entry()
 
-    def _open_setup_sensors_from_discovery(self) -> None:
+    def _open_setup_sensors_from_discovery(self, *, preferred_sensor_id: str | None = None) -> None:
         self.screen = SCREEN_SETUP_SENSORS
         self._active_footer_editor = None
+        self._setup_preferred_sensor_id = preferred_sensor_id
         if self._startup_discovered_ids:
             self._setup_phase = "setup_sensors"
             self._initialize_setup_sensor_browser()
@@ -1538,19 +1963,19 @@ class TempCtrlApp:
                 allowed_characters=self._room_name_charset,
                 max_characters=15,
             )
-        self._setup_prompt = "Raumname eingeben"
+        self._setup_prompt = "Enter room name"
 
     def _handle_footer_submit(self, accepted_text: str) -> None:
         if self._setup_phase == "code_entry":
             if len(accepted_text) < 4:
-                self._setup_prompt = "Setup-Code eingeben\n4 Ziffern noetig."
+                self._setup_prompt = "Enter setup code\n4 digits required."
                 return
             if accepted_text != self._setup_code:
                 self._setup_phase = "code_error"
                 self.show_modal_dialog(
                     ModalMessageDialog.ok(
                         category="Warning",
-                        message="Code falsch.",
+                        message="Incorrect code.",
                     )
                 )
                 return
@@ -1568,10 +1993,10 @@ class TempCtrlApp:
         if self._setup_phase == "room_name_entry":
             normalized = accepted_text.strip()
             if not normalized:
-                self._setup_prompt = "Raumname eingeben\nNicht leer lassen."
+                self._setup_prompt = "Enter room name\nMust not be empty."
                 return
             if self.settings is None:
-                self._show_display_error("Setup nicht initialisiert.")
+                self._show_display_error("Setup is not initialized.")
                 return
             try:
                 saved_name = self.settings.save_room_name(normalized)
@@ -1580,7 +2005,7 @@ class TempCtrlApp:
                 self.show_modal_dialog(
                     ModalMessageDialog.ok(
                         category="Error",
-                        message="Speichern fehlgeschlagen.\nBitte erneut versuchen.",
+                        message="Saving failed.\nPlease try again.",
                     )
                 )
                 return
@@ -1590,19 +2015,45 @@ class TempCtrlApp:
         if self._setup_phase == "setup_sensor_name_edit":
             normalized = accepted_text.strip()
             if not normalized:
-                self._setup_prompt = "Name eingeben\nNicht leer lassen."
+                self._setup_prompt = "Enter name\nMust not be empty."
                 return
             sensor_id = self._setup_name_edit_sensor_id
             if sensor_id is None:
-                self._show_display_error("Setup-Sensor fehlt.")
+                self._show_display_error("Missing setup sensor.")
                 return
+            if self.settings is not None and sensor_id in self.settings.snapshot().sensors:
+                try:
+                    self.settings.rename_sensor(sensor_id, normalized)
+                except OSError:
+                    self._setup_prompt = "Save failed.\\nLong-click to retry."
+                    return
             self._setup_sensor_name_drafts[sensor_id] = normalized
             self._apply_setup_name_drafts()
             self._active_footer_editor = None
             self._setup_name_edit_sensor_id = None
             self._setup_sensor_action_index = None
-            self._setup_phase = "setup_sensors"
-            self._request_setup_sensor_measurement(force=True)
+            if self._setup_name_edit_return_to_setpoint and sensor_id is not None:
+                self._setup_name_edit_return_to_setpoint = False
+                self._continue_new_sensor_setpoint_flow(sensor_id)
+            else:
+                self._setup_phase = "setup_sensors"
+                self._request_setup_sensor_measurement(force=True)
+            return
+
+        if self._setup_phase == "basic_code_entry":
+            if len(accepted_text) < 4:
+                self._setup_prompt = "Enter setup code\n4 digits required."
+                return
+            if accepted_text != self._setup_code:
+                self.show_modal_dialog(
+                    ModalMessageDialog.ok(
+                        category="Warning",
+                        message="Incorrect code.",
+                    )
+                )
+                return
+            self._open_setup_sensors_from_discovery(preferred_sensor_id=self._basic_origin_sensor_id)
+            return
 
     def _retry_setup_sensor_discovery(self) -> None:
         try:
@@ -1625,10 +2076,10 @@ class TempCtrlApp:
         main.clear()
         footer.clear()
         font_8 = header.default_font
-        if self._setup_phase == "code_entry":
-            header.draw_text(1, 0, "Setup-Code", align="left")
+        if self._setup_phase in {"code_entry", "basic_code_entry"}:
+            header.draw_text(1, 0, "Setup Code", align="left")
         else:
-            header.draw_text(1, 0, "Setup-Name", align="left")
+            header.draw_text(1, 0, "Room Name", align="left")
         lines = wrap_text_lines_with_breaks(
             font_8,
             self._setup_prompt,
@@ -1647,8 +2098,8 @@ class TempCtrlApp:
         footer.clear()
         font_8 = header.default_font
         header.draw_text(1, 0, SCREEN_SETUP_SENSORS, align="left")
-        main_text = "Keine Sensoren"
-        action_text = "Neu suchen"
+        main_text = "No sensors"
+        action_text = "Retry scan"
         if font_8.text_width(main_text) > main.width:
             raise RuntimeError("Setup sensors empty text does not fit display font.")
         if font_8.text_width(action_text) > footer.width:
@@ -1659,9 +2110,9 @@ class TempCtrlApp:
 
     def _initialize_setup_sensor_browser(self) -> None:
         if self.settings is None:
-            self._show_display_error("Setup nicht initialisiert.")
+            self._show_display_error("Setup is not initialized.")
             return
-        previous_sensor_id = None
+        previous_sensor_id = self._setup_preferred_sensor_id
         selected_entry = self._selected_setup_sensor_entry()
         if selected_entry is not None:
             previous_sensor_id = selected_entry.sensor_id
@@ -1683,6 +2134,7 @@ class TempCtrlApp:
                 (index for index, entry in enumerate(entries) if entry.sensor_id == previous_sensor_id),
                 0,
             )
+        self._setup_preferred_sensor_id = None
         self._setup_sensor_action_index = None
         self._setup_measurement_last_request_monotonic = 0.0
         if self._setup_measurement_worker is None:
@@ -1715,22 +2167,28 @@ class TempCtrlApp:
         header.draw_text(1, 0, "S.Config", align="left")
         header.draw_text(127, 0, f"{position}/{total}", align="right")
         if total == 0:
-            main.draw_text(1, 0, "Keine IDs", font=font_8, align="left")
+            main.draw_text(1, 0, "No IDs", font=font_8, align="left")
             return
         entry = self._setup_sensor_entries[self._setup_sensor_index]
+        protection_text = "-"
+        if self.settings is not None:
+            snapshot = self.settings.snapshot()
+            sensor_cfg = snapshot.sensors.get(entry.sensor_id)
+            if sensor_cfg is not None:
+                protection_text = _normalize_protection(sensor_cfg.protection)
         id_lines = _split_sensor_id_lines(entry.sensor_id, font_8, main.width)
         while len(id_lines) < 2:
             id_lines.append("")
         name_text = _fit_text_for_width(font_8, entry.name or "-", main.width)
         temp_text = _fit_text_for_width(font_8, f"Temp: {_format_setup_temperature(self._setup_sensor_temps.get(entry.sensor_id))}", main.width)
-        status_text = _fit_text_for_width(font_8, f"Status: {entry.status}", main.width)
+        status_text = _fit_text_for_width(font_8, f"{_visible_status(entry.status)} {protection_text}", main.width)
         output_text = _fit_text_for_width(font_8, entry.output_label or "-", main.width)
         lines = [id_lines[0], id_lines[1], name_text, temp_text, status_text, output_text]
         for line_index, line in enumerate(lines):
             main.draw_text(1, line_index * 8, line, font=font_8, align="left")
         if self._setup_sensor_action_index is not None:
             actions = _visible_setup_actions_for_status(entry.status)
-            label = actions[self._setup_sensor_action_index]
+            label = actions[self._setup_sensor_action_index][1]
             if font_8.text_width(label) > footer.width:
                 raise RuntimeError(f"Setup action '{label}' does not fit footer width.")
             fill_rect(footer, 0, 0, footer.width, min(8, footer.height), value=True)
@@ -1770,6 +2228,245 @@ class TempCtrlApp:
             main.draw_text(1, row * 8, sensor_line, font=font_8, align="left")
             row += 1
 
+    def _render_setup_new_sensor_choice_screen(self) -> None:
+        header = self.display.region("header")
+        main = self.display.region("main")
+        footer = self.display.region("footer")
+        header.clear()
+        main.clear()
+        footer.clear()
+        font_8 = header.default_font
+        header.draw_text(1, 0, "S.Config", align="left")
+        sensor_id = self._setup_new_sensor_target_id or "-"
+        prompt_lines = wrap_text_lines_with_breaks(
+            font_8,
+            self._setup_prompt,
+            max_width=main.width - 2,
+            max_lines=4,
+        )
+        for line_index, line in enumerate(prompt_lines):
+            main.draw_text(1, line_index * 8, line, font=font_8, align="left")
+        main.draw_text(1, 32, f"ID: {sensor_id}", font=font_8, align="left")
+        choice = ""
+        if self._setup_phase == "setup_sensor_output_select":
+            if self._setup_output_choices:
+                choice = self._setup_output_choices[self._setup_output_choice_index].display_label
+            else:
+                choice = NO_OUTPUT_AVAILABLE_LABEL
+        elif self._setup_phase == "setup_sensor_mode_select":
+            choice = (HEATING, COOLING)[self._setup_mode_choice_index]
+        elif self._setup_phase == "setup_sensor_protection_select":
+            choice = (PROTECTION_PROTECTED, PROTECTION_PUBLIC)[self._setup_protection_choice_index]
+        main.draw_text(1, 40, _fit_text_for_width(font_8, choice, main.width), font=font_8, align="left")
+        fill_rect(footer, 0, 0, footer.width, min(8, footer.height), value=True)
+        footer.draw_text(footer.width // 2, 0, "Click: Select", font=font_8, align="center", invert=True)
+
+    def _render_setup_limits_editor_screen(self) -> None:
+        header = self.display.region("header")
+        main = self.display.region("main")
+        footer = self.display.region("footer")
+        header.clear()
+        main.clear(value=True)
+        footer.clear()
+        sensor_id = self._setup_limits_sensor_id
+        if sensor_id is None:
+            return
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        label, attribute_name, _minimum, _maximum = self._limit_step_spec(self._setup_limits_step_index)
+        value = getattr(draft, attribute_name)
+        precision = 1
+        text = _format_edit_value(value, precision)
+        header.draw_text(1, 0, label, align="left")
+        main_layout = _layout_field(
+            region_width=main.width,
+            region_height=main.height,
+            font=main.default_font,
+            candidate_texts=[text, "+125.0°", "-55.0°"],
+            gap=2,
+            preferred_x=None,
+        )
+        main.draw_text(
+            main_layout.value_x,
+            main_layout.value_y,
+            text,
+            font=main_layout.font,
+            align="left",
+            invert=True,
+        )
+        footer_text = self._limit_editor_footer_text(sensor_id)
+        footer.draw_text(1, 0, _fit_text_for_width(footer.default_font, footer_text, footer.width), align="left")
+
+    def _limit_editor_footer_text(self, sensor_id: str) -> str:
+        if self.settings is None:
+            return sensor_id
+        snapshot = self.settings.snapshot()
+        sensor = snapshot.sensors.get(sensor_id)
+        if sensor is not None and sensor.name.strip():
+            return sensor.name
+        draft_name = self._setup_sensor_name_drafts.get(sensor_id)
+        if draft_name:
+            return draft_name
+        return sensor_id
+
+    def _limit_step_spec(self, step_index: int) -> tuple[str, str, float, float]:
+        specs = (
+            ("Setpoint min", "setpoint_min", SETPOINT_LIMIT_MIN, SETPOINT_LIMIT_MAX),
+            ("Setpoint max", "setpoint_max", SETPOINT_LIMIT_MIN, SETPOINT_LIMIT_MAX),
+            ("Hyst. min", "hysteresis_min", HYSTERESIS_LIMIT_MIN, HYSTERESIS_LIMIT_MAX),
+            ("Hyst. max", "hysteresis_max", HYSTERESIS_LIMIT_MIN, HYSTERESIS_LIMIT_MAX),
+        )
+        return specs[max(0, min(step_index, len(specs) - 1))]
+
+    def _handle_setup_limits_edit_event(self, event: AppEvent) -> None:
+        sensor_id = self._setup_limits_sensor_id
+        if sensor_id is None:
+            self._show_display_error("Missing setup sensor.")
+            return
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        if event.name == "rotate" and event.payload in (1, -1):
+            _label, attribute_name, minimum, maximum = self._limit_step_spec(self._setup_limits_step_index)
+            previous = getattr(draft, attribute_name)
+            stepped = _step_tenths_with_bounds(previous, int(event.payload), minimum, maximum)
+            setattr(draft, attribute_name, stepped)
+            self.render()
+            return
+        if event.name == "double_click":
+            self._setup_limits_step_index = max(0, self._setup_limits_step_index - 1)
+            self.render()
+            return
+        if event.name == "long_click":
+            draft.paused_limit_step = self._setup_limits_step_index
+            self._setup_phase = "setup_sensors"
+            self._setup_sensor_action_index = None
+            self.render()
+            return
+        if event.name != "click":
+            return
+        if not self._accept_limit_step(sensor_id):
+            self.render()
+            return
+        if self._setup_limits_step_index < 3:
+            self._setup_limits_step_index += 1
+            self.render()
+            return
+        if self._setup_limits_new_sensor_flow:
+            self._publish_new_sensor_from_draft(sensor_id)
+        else:
+            self._save_limits_for_existing_sensor(sensor_id)
+        self.render()
+
+    def _accept_limit_step(self, sensor_id: str) -> bool:
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        step = self._setup_limits_step_index
+        if step >= 1:
+            if draft.setpoint_min > draft.setpoint_max:
+                self._setup_limits_step_index = 0
+                self.show_modal_dialog(
+                    ModalMessageDialog.ok(
+                        category="Warning",
+                        message="Setpoint min must not exceed setpoint max.",
+                    )
+                )
+                return False
+            try:
+                _setpoint_selectable_bounds(draft.setpoint_min, draft.setpoint_max)
+            except ValueError as error:
+                self._setup_limits_step_index = 0
+                self.show_modal_dialog(
+                    ModalMessageDialog.ok(
+                        category="Warning",
+                        message=str(error),
+                    )
+                )
+                return False
+        if step >= 3:
+            if draft.hysteresis_min < HYSTERESIS_LIMIT_MIN:
+                self._setup_limits_step_index = 2
+                self.show_modal_dialog(
+                    ModalMessageDialog.ok(
+                        category="Warning",
+                        message=f"Hyst. min must be at least {HYSTERESIS_LIMIT_MIN} C.",
+                    )
+                )
+                return False
+            if draft.hysteresis_min > draft.hysteresis_max:
+                self._setup_limits_step_index = 2
+                self.show_modal_dialog(
+                    ModalMessageDialog.ok(
+                        category="Warning",
+                        message="Hyst. min must not exceed hyst. max.",
+                    )
+                )
+                return False
+        return True
+
+    def _handle_setup_output_select_event(self, event: AppEvent) -> None:
+        if event.name == "rotate" and event.payload in (1, -1):
+            if self._setup_output_choices:
+                self._setup_output_choice_index = (
+                    self._setup_output_choice_index + int(event.payload)
+                ) % len(self._setup_output_choices)
+            self.render()
+            return
+        if event.name == "long_click":
+            self._return_to_setup_browser_from_choice()
+            return
+        if event.name != "click":
+            return
+        sensor_id = self._setup_new_sensor_target_id
+        if sensor_id is None:
+            self._show_display_error("Missing setup sensor.")
+            return
+        if not self._setup_output_choices:
+            self._show_output_unavailable_dialog()
+            return
+        selected_output = self._setup_output_choices[self._setup_output_choice_index].output_id
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        draft.output_id = selected_output
+        self._continue_new_sensor_setpoint_flow(sensor_id)
+
+    def _handle_setup_mode_select_event(self, event: AppEvent) -> None:
+        if event.name == "rotate" and event.payload in (1, -1):
+            self._setup_mode_choice_index = (self._setup_mode_choice_index + int(event.payload)) % 2
+            self.render()
+            return
+        if event.name == "long_click":
+            self._return_to_setup_browser_from_choice()
+            return
+        if event.name != "click":
+            return
+        sensor_id = self._setup_new_sensor_target_id
+        if sensor_id is None:
+            self._show_display_error("Missing setup sensor.")
+            return
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        draft.mode = (HEATING, COOLING)[self._setup_mode_choice_index]
+        self._continue_new_sensor_setpoint_flow(sensor_id)
+
+    def _handle_setup_protection_select_event(self, event: AppEvent) -> None:
+        if event.name == "rotate" and event.payload in (1, -1):
+            self._setup_protection_choice_index = (self._setup_protection_choice_index + int(event.payload)) % 2
+            self.render()
+            return
+        if event.name == "long_click":
+            self._return_to_setup_browser_from_choice()
+            return
+        if event.name != "click":
+            return
+        sensor_id = self._setup_new_sensor_target_id
+        if sensor_id is None:
+            self._show_display_error("Missing setup sensor.")
+            return
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        draft.protection = (PROTECTION_PROTECTED, PROTECTION_PUBLIC)[self._setup_protection_choice_index]
+        self._continue_new_sensor_setpoint_flow(sensor_id)
+
+    def _return_to_setup_browser_from_choice(self) -> None:
+        self._setup_phase = "setup_sensors"
+        self._setup_new_sensor_target_id = None
+        self._setup_sensor_action_index = None
+        self.render()
+
     def _handle_setup_sensor_rotate(self, direction: int) -> None:
         if not self._setup_sensor_entries:
             return
@@ -1791,21 +2488,32 @@ class TempCtrlApp:
             return
         entry = self._setup_sensor_entries[self._setup_sensor_index]
         actions = _visible_setup_actions_for_status(entry.status)
-        action_label = actions[self._setup_sensor_action_index]
-        if action_label == "Beibehalten":
+        action_id, _action_label = actions[self._setup_sensor_action_index]
+        if action_id == "keep":
             self._setup_sensor_action_index = None
             return
-        if action_label in {"Umbenennen", "Name vergeben"}:
+        if action_id in {"rename", "name"}:
             self._open_setup_sensor_name_editor(entry)
+            return
+        if action_id == "protection":
+            self._toggle_setup_sensor_protection(entry.sensor_id)
+            self._setup_sensor_action_index = None
+            return
+        if action_id == "limits":
+            self._open_setup_limits_editor(entry.sensor_id, new_sensor_flow=False)
+            return
+        if action_id == "edit":
+            self._enter_setup_editor(entry.sensor_id)
             return
 
     def _open_setup_sensor_name_editor(self, entry: SetupSensorEntry) -> None:
+        self._setup_name_edit_return_to_setpoint = False
         if entry.status == "OK":
             initial_name = self._setup_sensor_name_drafts.get(entry.sensor_id, entry.name or "")
-            self._setup_prompt = "Namen aendern"
+            self._setup_prompt = "Rename sensor"
         else:
             initial_name = self._setup_sensor_name_drafts.get(entry.sensor_id, "")
-            self._setup_prompt = "Name eingeben"
+            self._setup_prompt = "Enter name"
         self._setup_name_edit_sensor_id = entry.sensor_id
         self._active_footer_editor = FooterTextEditor(
             initial_text=initial_name,
@@ -1813,6 +2521,439 @@ class TempCtrlApp:
             max_characters=15,
         )
         self._setup_phase = "setup_sensor_name_edit"
+
+    def _enter_setup_editor(self, sensor_id: str) -> None:
+        if self.settings is None:
+            self._show_display_error("Setup is not initialized.")
+            return
+        snapshot = self.settings.snapshot()
+        if sensor_id not in snapshot.sensors:
+            self._continue_new_sensor_setpoint_flow(sensor_id)
+            return
+        selected = self._ensure_runtime_sensor_for_setup(sensor_id)
+        if selected is None:
+            self._show_display_error("Selected sensor is not available in Setup.")
+            return
+        self._editor_context = "setup"
+        self._edit_sensor_index = self._selected_index
+        self._edit_active_field = FIELD_SETPOINT
+        self._setup_sensor_action_index = None
+        config = selected.config
+        try:
+            _setpoint_selectable_bounds(config.setpoint_min, config.setpoint_max)
+        except ValueError as error:
+            self.show_modal_dialog(
+                ModalMessageDialog.ok(
+                    category="Warning",
+                    message=str(error),
+                )
+            )
+            self._open_setup_limits_editor(sensor_id, new_sensor_flow=False)
+            return
+        self._setpoint_draft = _normalize_setpoint_candidate(config.threshold, config.setpoint_min, config.setpoint_max)
+        self._hysteresis_draft = config.hysteresis
+        self._setpoint_confirmation_pending = not selected.settings.is_setpoint_confirmed(sensor_id)
+        self.screen = SCREEN_SETPOINT
+        self._setup_phase = "setup_sensor_edit"
+        self.render()
+
+    def _get_or_create_new_sensor_draft(self, sensor_id: str) -> SetupSensorDraft:
+        draft = self._setup_new_sensor_drafts.get(sensor_id)
+        if draft is not None:
+            return draft
+        draft = SetupSensorDraft(sensor_id=sensor_id)
+        if sensor_id in self._setup_sensor_name_drafts:
+            draft.name = self._setup_sensor_name_drafts[sensor_id]
+        self._setup_new_sensor_drafts[sensor_id] = draft
+        return draft
+
+    def _draft_saved_assignments(self, *, sensor_id: str | None = None) -> dict[str, str]:
+        if self.settings is None:
+            return {}
+        snapshot = self.settings.snapshot()
+        assignments = {
+            existing_sensor_id: sensor_cfg.output_id
+            for existing_sensor_id, sensor_cfg in snapshot.sensors.items()
+        }
+        for draft_sensor_id, draft in self._setup_new_sensor_drafts.items():
+            if draft.output_id is None:
+                continue
+            if sensor_id is not None and draft_sensor_id == sensor_id:
+                continue
+            assignments[draft_sensor_id] = draft.output_id
+        return assignments
+
+    def _show_output_unavailable_dialog(self) -> None:
+        self.show_modal_dialog(
+            ModalMessageDialog.ok(
+                category="Warning",
+                message="No output available.\nAdjust assignments in S.Config.",
+            )
+        )
+
+    def _continue_new_sensor_setpoint_flow(self, sensor_id: str) -> None:
+        if self.settings is None:
+            self._show_display_error("Setup is not initialized.")
+            return
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        if sensor_id in self._setup_sensor_name_drafts:
+            draft.name = self._setup_sensor_name_drafts[sensor_id]
+        if not (draft.name and draft.name.strip()):
+            entry = self._selected_setup_sensor_entry()
+            if entry is None or entry.sensor_id != sensor_id:
+                entry = SetupSensorEntry(
+                    sensor_id=sensor_id,
+                    status="NEU",
+                    is_present=True,
+                    name=None,
+                    output_id=None,
+                    output_label=None,
+                )
+            self._open_setup_sensor_name_editor(entry)
+            self._setup_name_edit_return_to_setpoint = True
+            self._setup_prompt = "Enter name"
+            self.render()
+            return
+        if draft.output_id is None:
+            available = self.setup_available_outputs_for_sensor(
+                sensor_id,
+                saved_assignments=self._draft_saved_assignments(sensor_id=sensor_id),
+            )
+            self._setup_new_sensor_target_id = sensor_id
+            self._setup_output_choices = available
+            self._setup_output_choice_index = 0
+            self._setup_phase = "setup_sensor_output_select"
+            self._setup_prompt = "Select output"
+            if not available:
+                self._show_output_unavailable_dialog()
+            self.render()
+            return
+        if draft.mode not in {HEATING, COOLING}:
+            self._setup_new_sensor_target_id = sensor_id
+            self._setup_mode_choice_index = 0
+            self._setup_phase = "setup_sensor_mode_select"
+            self._setup_prompt = "Select mode"
+            self.render()
+            return
+        if draft.protection not in {PROTECTION_PUBLIC, PROTECTION_PROTECTED}:
+            self._setup_new_sensor_target_id = sensor_id
+            self._setup_protection_choice_index = 0
+            self._setup_phase = "setup_sensor_protection_select"
+            self._setup_prompt = "Select protection"
+            self.render()
+            return
+        try:
+            self.setup_assign_output_drafts(
+                sensor_id,
+                draft.output_id,
+                saved_assignments=self._draft_saved_assignments(sensor_id=sensor_id),
+            )
+        except ValueError:
+            self._setup_new_sensor_target_id = sensor_id
+            self._setup_phase = "setup_sensor_output_select"
+            self._setup_prompt = "Output changed. Select again."
+            self.show_modal_dialog(
+                ModalMessageDialog.ok(
+                    category="Warning",
+                    message="Selected output is no longer available.",
+                )
+            )
+            return
+        self._open_setup_limits_editor(sensor_id, new_sensor_flow=True)
+
+    def _open_setup_limits_editor(self, sensor_id: str, *, new_sensor_flow: bool) -> None:
+        if self.settings is None:
+            self._show_display_error("Setup is not initialized.")
+            return
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        if not new_sensor_flow and draft.paused_limit_step is None:
+            config = self.settings.get(sensor_id)
+            draft.name = config.name
+            draft.output_id = config.output_id
+            draft.mode = config.mode
+            draft.protection = config.protection
+            draft.setpoint_min = config.setpoint_min
+            draft.setpoint_max = config.setpoint_max
+            draft.hysteresis_min = config.hysteresis_min
+            draft.hysteresis_max = config.hysteresis_max
+            draft.hysteresis = config.hysteresis
+        self._setup_limits_sensor_id = sensor_id
+        self._setup_limits_new_sensor_flow = new_sensor_flow
+        self._setup_limits_step_index = draft.paused_limit_step or 0
+        self._setup_phase = "setup_sensor_limits_edit"
+        self.screen = SCREEN_SETUP_SENSORS
+        self._setup_sensor_action_index = None
+        self.render()
+
+    def _build_sensor_config_from_draft(self, sensor_id: str) -> SensorConfig:
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        proposed = _initial_setpoint_proposal(draft.setpoint_min, draft.setpoint_max)
+        created = SensorConfig(
+            sensor_id=sensor_id,
+            name=draft.name.strip(),
+            output_id=draft.output_id,
+            mode=draft.mode,
+            threshold=proposed,
+            hysteresis=_clamp(draft.hysteresis, draft.hysteresis_min, draft.hysteresis_max),
+            protection=_normalize_protection(draft.protection),
+            setpoint_min=draft.setpoint_min,
+            setpoint_max=draft.setpoint_max,
+            hysteresis_min=draft.hysteresis_min,
+            hysteresis_max=draft.hysteresis_max,
+        )
+        return created
+
+    def _publish_new_sensor_from_draft(self, sensor_id: str) -> None:
+        try:
+            created = self._build_sensor_config_from_draft(sensor_id)
+        except ValueError as error:
+            self.show_modal_dialog(
+                ModalMessageDialog.ok(
+                    category="Warning",
+                    message=str(error),
+                )
+            )
+            self._open_setup_limits_editor(sensor_id, new_sensor_flow=True)
+            return
+        try:
+            persisted = self.settings.ensure_sensor(created, setpoint_confirmed=False)
+        except Exception:
+            logger.exception("Saving new sensor draft failed for %s", sensor_id)
+            self._show_retry_cancel_error(
+                message="Save failed.",
+                retry_action=lambda: self._publish_new_sensor_from_draft(sensor_id),
+            )
+            return
+        self._setup_new_sensor_drafts.pop(sensor_id, None)
+        self._setup_sensor_config_drafts[sensor_id] = persisted
+        self._initialize_setup_sensor_browser()
+        self._setup_new_sensor_target_id = None
+        self._setup_output_choices = ()
+        self._setup_limits_sensor_id = None
+        self._setup_limits_step_index = 0
+        self._setup_limits_new_sensor_flow = False
+        selected = self._ensure_runtime_sensor_for_setup(sensor_id)
+        if selected is None:
+            self._show_display_error("Selected sensor is not available in Setup.")
+            return
+        self._editor_context = "setup"
+        self._edit_sensor_index = self._selected_index
+        self._edit_active_field = FIELD_SETPOINT
+        self._setup_sensor_action_index = None
+        config = selected.config
+        self._setpoint_draft = _normalize_setpoint_candidate(config.threshold, config.setpoint_min, config.setpoint_max)
+        self._hysteresis_draft = config.hysteresis
+        self._setpoint_confirmation_pending = True
+        self.screen = SCREEN_SETPOINT
+        self._setup_phase = "setup_sensor_edit"
+        self.render()
+
+    def _save_limits_for_existing_sensor(self, sensor_id: str) -> None:
+        if self.settings is None:
+            self._show_display_error("Setup is not initialized.")
+            return
+        draft = self._get_or_create_new_sensor_draft(sensor_id)
+        try:
+            updated = self.settings.save_limits(
+                sensor_id,
+                setpoint_min=draft.setpoint_min,
+                setpoint_max=draft.setpoint_max,
+                hysteresis_min=draft.hysteresis_min,
+                hysteresis_max=draft.hysteresis_max,
+                require_setpoint_reconfirmation=False,
+            )
+        except Exception:
+            logger.exception("Saving limits failed for %s", sensor_id)
+            self._show_retry_cancel_error(
+                message="Save failed.",
+                retry_action=lambda: self._save_limits_for_existing_sensor(sensor_id),
+            )
+            return
+        self._setup_new_sensor_drafts.pop(sensor_id, None)
+        self._setup_sensor_config_drafts[sensor_id] = updated
+        self._setup_limits_sensor_id = None
+        self._setup_limits_step_index = 0
+        self._setup_limits_new_sensor_flow = False
+        self._enter_setup_editor(sensor_id)
+
+    def _ensure_runtime_sensor_for_setup(self, sensor_id: str) -> SensorRuntime | None:
+        for index, sensor in enumerate(self._sensors):
+            if sensor.sensor_id == sensor_id:
+                self._selected_index = index
+                return sensor
+        if self.settings is None:
+            return None
+        snapshot = self.settings.snapshot()
+        if sensor_id not in snapshot.sensors:
+            return None
+        runtime = SensorRuntime(
+            sensor_id=sensor_id,
+            settings=self.settings,
+            temperature=self._setup_sensor_temps.get(sensor_id),
+            output_level=0,
+        )
+        self._sensors.append(runtime)
+        self._selected_index = len(self._sensors) - 1
+        return runtime
+
+    def _toggle_setup_sensor_protection(self, sensor_id: str) -> None:
+        if self.settings is None:
+            self._show_display_error("Setup is not initialized.")
+            return
+        config = self.settings.get(sensor_id)
+        next_value = PROTECTION_PUBLIC if _normalize_protection(config.protection) == PROTECTION_PROTECTED else PROTECTION_PROTECTED
+        self.settings.save(sensor_id, FIELD_PROTECTION, next_value)
+        self._initialize_setup_sensor_browser()
+
+    def _show_setup_pending_message(self, message: str, *, sensor_id: str | None = None) -> None:
+        if sensor_id is not None:
+            self._setup_preferred_sensor_id = sensor_id
+            self._initialize_setup_sensor_browser()
+        self.show_modal_dialog(
+            ModalMessageDialog.ok(
+                category="Warning",
+                message=message,
+            )
+        )
+
+    def _is_hysteresis_band(self, *, mode: str, threshold: float, hysteresis: float, temperature: float) -> bool:
+        if mode == HEATING:
+            return (threshold - hysteresis) <= temperature < threshold
+        if mode == COOLING:
+            return threshold < temperature <= (threshold + hysteresis)
+        return False
+
+    def _attempt_complete_setup_from_browser(self) -> None:
+        if self.settings is None:
+            self._show_display_error("Setup is not initialized.")
+            return
+        if self._setup_sensor_action_index is not None:
+            self._setup_sensor_action_index = None
+            return
+        previously_selected_id = self.selected_sensor.sensor_id if self.selected_sensor is not None else None
+        try:
+            discovered_ids = self.discover_sensor_ids()
+        except Exception as error:
+            self._show_display_error(str(error))
+            return
+        self._startup_discovered_ids = list(discovered_ids)
+        if not discovered_ids:
+            self._setup_phase = "setup_sensors_empty"
+            self.screen = SCREEN_SETUP_SENSORS
+            return
+        snapshot = self.settings.snapshot()
+        try:
+            normalized_room_name = _normalize_room_name_for_startup(snapshot.room_name)
+        except ValueError as error:
+            self._show_display_error(str(error))
+            return
+        if not normalized_room_name:
+            self._show_setup_pending_message("Room name missing")
+            return
+        try:
+            if self._output_assignment_rules is None:
+                raise RuntimeError("Hardware outputs are not initialized.")
+            self._output_assignment_rules.validate_reservations(
+                {sensor_id: sensor_cfg.output_id for sensor_id, sensor_cfg in snapshot.sensors.items()},
+                ignored_assignments=snapshot.ignored_sensor_outputs,
+            )
+        except Exception as error:
+            self._show_display_error(str(error))
+            return
+        ignored_sensor_ids = set(snapshot.ignored_sensor_outputs)
+        active_discovered_ids = [sensor_id for sensor_id in discovered_ids if sensor_id not in ignored_sensor_ids]
+        if not active_discovered_ids:
+            self._show_setup_pending_message("Only ignored sensors detected")
+            return
+        active_discovered_set = set(active_discovered_ids)
+        active_saved_set = {
+            sensor_id
+            for sensor_id in snapshot.sensors
+            if sensor_id not in ignored_sensor_ids
+        }
+        if active_discovered_set != active_saved_set:
+            missing = sorted(active_discovered_set - active_saved_set)
+            self._show_setup_pending_message(
+                "Sensor IDs differ",
+                sensor_id=missing[0] if missing else None,
+            )
+            return
+        pending_confirmation_ids = [
+            sensor_id
+            for sensor_id in active_discovered_ids
+            if sensor_id in snapshot.sensors and not self.settings.is_setpoint_confirmed(sensor_id)
+        ]
+        if pending_confirmation_ids:
+            self._show_setup_pending_message(
+                "Setpoint confirmation required",
+                sensor_id=pending_confirmation_ids[0],
+            )
+            return
+        previous_levels = {sensor.sensor_id: sensor.output_level for sensor in self._sensors}
+        previous_configs = {sensor.sensor_id: sensor.config for sensor in self._sensors}
+        try:
+            measured_values = self.read_initial_values(active_discovered_ids)
+            runtime: list[SensorRuntime] = []
+            output_levels: dict[str, int] = {}
+            for sensor_id in active_discovered_ids:
+                sensor_cfg = snapshot.sensors[sensor_id]
+                temperature = measured_values.get(sensor_id)
+                if temperature is None:
+                    raise RuntimeError(f"No valid startup reading for sensor '{sensor_id}'.")
+                if (
+                    isinstance(temperature, bool)
+                    or not isinstance(temperature, (int, float))
+                    or not math.isfinite(temperature)
+                ):
+                    raise RuntimeError(f"Invalid startup reading for sensor '{sensor_id}': {temperature!r}")
+                rounded_temperature = _round_temperature_tenths(float(temperature))
+                if (
+                    sensor_id in previous_configs
+                    and previous_configs[sensor_id] == sensor_cfg
+                    and self._is_hysteresis_band(
+                        mode=sensor_cfg.mode,
+                        threshold=sensor_cfg.threshold,
+                        hysteresis=sensor_cfg.hysteresis,
+                        temperature=rounded_temperature,
+                    )
+                ):
+                    level = previous_levels.get(sensor_id, 1)
+                else:
+                    level = initial_output_level(
+                        mode=sensor_cfg.mode,
+                        threshold=sensor_cfg.threshold,
+                        hysteresis=sensor_cfg.hysteresis,
+                        temperature=rounded_temperature,
+                    )
+                output_levels[sensor_cfg.output_id] = level
+                runtime.append(
+                    SensorRuntime(
+                        sensor_id=sensor_id,
+                        settings=self.settings,
+                        temperature=rounded_temperature,
+                        output_level=level,
+                    )
+                )
+            self.apply_output_levels(output_levels)
+        except Exception as error:
+            self._show_display_error(str(error))
+            return
+        self._room_name = normalized_room_name
+        self._sensors = runtime
+        selected_id = previously_selected_id or self._setup_preferred_sensor_id
+        self._selected_index = 0
+        if selected_id is not None:
+            for index, sensor in enumerate(self._sensors):
+                if sensor.sensor_id == selected_id:
+                    self._selected_index = index
+                    break
+        if self._setup_measurement_worker is not None:
+            self._setup_measurement_worker.stop()
+            self._setup_measurement_worker = None
+        self._setup_phase = None
+        self._active_footer_editor = None
+        self._active_dialog = None
+        self.screen = SCREEN_DEFAULT
 
     def _service_setup_sensor_measurements(self) -> None:
         worker = self._setup_measurement_worker
@@ -1854,15 +2995,19 @@ class TempCtrlApp:
         self.failure_reason = reason
         self.render()
 
-    def _enter_editor(self) -> None:
+    def _enter_public_editor(self) -> None:
         selected = self.selected_sensor
         if selected is None:
             return
+        if _normalize_protection(selected.config.protection) != PROTECTION_PUBLIC:
+            return
+        self._editor_context = "public"
         self._edit_sensor_index = self._selected_index
         self._edit_active_field = FIELD_SETPOINT
         config = selected.config
-        self._setpoint_draft = config.threshold
+        self._setpoint_draft = _normalize_setpoint_candidate(config.threshold, config.setpoint_min, config.setpoint_max)
         self._hysteresis_draft = config.hysteresis
+        self._setpoint_confirmation_pending = False
         self.screen = SCREEN_SETPOINT
         self.render()
 
@@ -1875,6 +3020,8 @@ class TempCtrlApp:
             self.render()
             return
         if event.name == "double_click":
+            if self._editor_context == "public":
+                return
             self._edit_active_field = (
                 FIELD_HYSTERESIS
                 if self._edit_active_field == FIELD_SETPOINT
@@ -1895,7 +3042,7 @@ class TempCtrlApp:
         if selected is None:
             return
         if self._edit_active_field == FIELD_SETPOINT:
-            self._setpoint_draft = _step_with_bounds(
+            self._setpoint_draft = _step_setpoint_with_bounds(
                 self._setpoint_draft,
                 detent,
                 selected.config.setpoint_min,
@@ -1915,13 +3062,33 @@ class TempCtrlApp:
             return
         field = self._edit_active_field
         value = self._setpoint_draft if field == FIELD_SETPOINT else self._hysteresis_draft
+        self._attempt_save_editor_field(sensor_id=selected.sensor_id, field=field, value=value)
+
+    def _attempt_save_editor_field(self, *, sensor_id: str, field: str, value: float) -> None:
+        selected = self.selected_sensor
+        if selected is None or selected.sensor_id != sensor_id:
+            selected = self._ensure_runtime_sensor_for_setup(sensor_id)
+        if selected is None:
+            self._show_display_error("Selected sensor is not available in Setup.")
+            return
         try:
-            committed = selected.settings.save(selected.sensor_id, field, value)
+            if self._editor_context == "public":
+                committed = selected.settings.save_public_setpoint(sensor_id, value)
+                if committed is None:
+                    self._exit_editor(discard_unsaved=True)
+                    return
+            else:
+                committed = selected.settings.save(sensor_id, field, value)
         except Exception:
-            logger.exception("Saving %s failed for %s", field, selected.sensor_id)
+            logger.exception("Saving %s failed for %s", field, sensor_id)
+            self._show_retry_cancel_error(
+                message="Save failed.",
+                retry_action=lambda: self._attempt_save_editor_field(sensor_id=sensor_id, field=field, value=value),
+            )
             return
         if field == FIELD_SETPOINT:
             self._setpoint_draft = committed
+            self._setpoint_confirmation_pending = False
         else:
             self._hysteresis_draft = committed
 
@@ -1929,10 +3096,16 @@ class TempCtrlApp:
         if self._edit_sensor_index is not None:
             self._selected_index = self._edit_sensor_index
         self._edit_sensor_index = None
-        self.screen = SCREEN_DEFAULT
+        if self._editor_context == "setup":
+            self.screen = SCREEN_SETUP_SENSORS
+            self._setup_phase = "setup_sensors"
+            self._setup_sensor_action_index = None
+        else:
+            self.screen = SCREEN_DEFAULT
         if discard_unsaved:
             self._setpoint_draft = 0.0
             self._hysteresis_draft = 0.0
+            self._setpoint_confirmation_pending = False
         self.render()
 
     def _render_default_screen(self) -> None:
@@ -2011,29 +3184,39 @@ class TempCtrlApp:
                 invert=self._edit_active_field == FIELD_SETPOINT,
             )
 
-        footer_layout = _layout_footer_editor_field(
-            region_width=footer.width,
-            font=font_8,
-            sensor=selected,
-            field=FIELD_HYSTERESIS,
-            precision=hysteresis_precision,
-        )
-        footer.draw_text(
-            footer_layout.value_x,
-            footer_layout.value_y,
-            hysteresis_text,
-            font=font_8,
-            align="left",
-            invert=self._edit_active_field == FIELD_HYSTERESIS,
-        )
-        if _is_unsaved(self._hysteresis_draft, selected.saved_hysteresis):
+        if self._editor_context == "setup":
+            footer_layout = _layout_footer_editor_field(
+                region_width=footer.width,
+                font=font_8,
+                sensor=selected,
+                field=FIELD_HYSTERESIS,
+                precision=hysteresis_precision,
+            )
             footer.draw_text(
-                footer_layout.star_x,
+                footer_layout.value_x,
                 footer_layout.value_y,
-                "*",
+                hysteresis_text,
                 font=font_8,
                 align="left",
                 invert=self._edit_active_field == FIELD_HYSTERESIS,
+            )
+            if _is_unsaved(self._hysteresis_draft, selected.saved_hysteresis):
+                footer.draw_text(
+                    footer_layout.star_x,
+                    footer_layout.value_y,
+                    "*",
+                    font=font_8,
+                    align="left",
+                    invert=self._edit_active_field == FIELD_HYSTERESIS,
+                )
+        if self._setpoint_confirmation_pending and self._edit_active_field == FIELD_SETPOINT:
+            main.draw_text(
+                main_layout.star_x,
+                main_layout.value_y,
+                "*",
+                font=main_layout.font,
+                align="left",
+                invert=True,
             )
 
     def _render_not_implemented(self, screen_name: str) -> None:
@@ -2063,6 +3246,64 @@ class TempCtrlApp:
         reason_lines = wrap_text_lines(font_8, reason, max_width=107, max_lines=4)
         for line_index, line in enumerate(reason_lines):
             main.draw_text(20, 18 + (line_index * 8), line, font=font_8, align="left")
+
+    def _open_basic_settings(self) -> None:
+        selected = self.selected_sensor
+        self._basic_origin_sensor_id = selected.sensor_id if selected is not None else None
+        self._basic_focus_footer = False
+        self._active_footer_editor = None
+        self._setup_phase = "basic_settings"
+        self.screen = SCREEN_BASIC_SETTINGS
+        self.render()
+
+    def _set_basic_footer_focus(self, focused: bool) -> None:
+        self._basic_focus_footer = focused
+        if focused:
+            self._active_footer_editor = FooterTextEditor(
+                initial_text="",
+                allowed_characters="0123456789",
+                max_characters=4,
+            )
+            self._setup_phase = "basic_code_entry"
+            self._setup_prompt = "Enter setup code"
+        else:
+            self._active_footer_editor = None
+            self._setup_phase = "basic_settings"
+
+    def _handle_basic_settings_event(self, event: AppEvent) -> None:
+        if event.name == "double_click":
+            self._set_basic_footer_focus(not self._basic_focus_footer)
+            self.render()
+            return
+        if event.name == "long_click":
+            self.screen = SCREEN_DEFAULT
+            self._setup_phase = None
+            self._active_footer_editor = None
+            self.render()
+            return
+        if event.name == "click" and not self._basic_focus_footer:
+            if self._setup_requires_code:
+                self._set_basic_footer_focus(True)
+                self.render()
+                return
+            self._open_setup_sensors_from_discovery(preferred_sensor_id=self._basic_origin_sensor_id)
+            self.render()
+            return
+
+    def _render_basic_settings_screen(self) -> None:
+        header = self.display.region("header")
+        main = self.display.region("main")
+        footer = self.display.region("footer")
+        header.clear()
+        main.clear()
+        footer.clear()
+        font_8 = header.default_font
+        header.draw_text(1, 0, SCREEN_BASIC_SETTINGS, align="left")
+        main.draw_text(1, 0, "Setup access", font=font_8, align="left")
+        main.draw_text(1, 8, "Double click: code", font=font_8, align="left")
+        main.draw_text(1, 16, "Click: open Setup", font=font_8, align="left")
+        if self._basic_focus_footer:
+            fill_rect(footer, 0, 0, footer.width, min(8, footer.height), value=True)
 
     def _close_display(self) -> None:
         backend = self.display._backend  # noqa: SLF001
@@ -2491,6 +3732,71 @@ def _step_with_bounds(value: float, detent: int, minimum: float, maximum: float)
     return _from_tenths(stepped_tenths)
 
 
+def _step_tenths_with_bounds(value: float, detent: int, minimum: float, maximum: float) -> float:
+    value_tenths = _to_tenths(value)
+    minimum_tenths = _to_tenths(minimum)
+    maximum_tenths = _to_tenths(maximum)
+    stepped_tenths = value_tenths + detent
+    if stepped_tenths < minimum_tenths:
+        return _from_tenths(minimum_tenths)
+    if stepped_tenths > maximum_tenths:
+        return _from_tenths(maximum_tenths)
+    return _from_tenths(stepped_tenths)
+
+
+def _setpoint_validation_message(minimum: float, maximum: float) -> str:
+    return (
+        "Setpoint limits do not contain a valid 0.5 degC grid point. "
+        f"Adjust limits (min={minimum:.1f}, max={maximum:.1f})."
+    )
+
+
+def _setpoint_selectable_bounds(minimum: float, maximum: float) -> tuple[float, float]:
+    minimum_decimal = Decimal(str(minimum))
+    maximum_decimal = Decimal(str(maximum))
+    if minimum_decimal > maximum_decimal:
+        raise ValueError(_setpoint_validation_message(minimum, maximum))
+    lower_steps = (minimum_decimal / SETPOINT_GRID_STEP).to_integral_value(rounding=ROUND_CEILING)
+    upper_steps = (maximum_decimal / SETPOINT_GRID_STEP).to_integral_value(rounding=ROUND_FLOOR)
+    lower = lower_steps * SETPOINT_GRID_STEP
+    upper = upper_steps * SETPOINT_GRID_STEP
+    if lower > upper:
+        raise ValueError(_setpoint_validation_message(minimum, maximum))
+    return float(lower), float(upper)
+
+
+def _round_to_setpoint_grid(value: float) -> float:
+    scaled = Decimal(str(value)) / SETPOINT_GRID_STEP
+    lower = int(scaled.to_integral_value(rounding=ROUND_FLOOR))
+    upper = lower + 1
+    lower_distance = scaled - Decimal(lower)
+    upper_distance = Decimal(upper) - scaled
+    chosen_step = upper if lower_distance >= upper_distance else lower
+    return float(Decimal(chosen_step) * SETPOINT_GRID_STEP)
+
+
+def _clamp(value: float, minimum: float, maximum: float) -> float:
+    return max(minimum, min(maximum, value))
+
+
+def _normalize_setpoint_candidate(value: float, minimum: float, maximum: float) -> float:
+    lower, upper = _setpoint_selectable_bounds(minimum, maximum)
+    rounded = _round_to_setpoint_grid(value)
+    return _clamp(rounded, lower, upper)
+
+
+def _step_setpoint_with_bounds(value: float, detent: int, minimum: float, maximum: float) -> float:
+    lower, upper = _setpoint_selectable_bounds(minimum, maximum)
+    snapped = _clamp(_round_to_setpoint_grid(value), lower, upper)
+    stepped = snapped + (float(SETPOINT_GRID_STEP) * detent)
+    return _clamp(stepped, lower, upper)
+
+
+def _initial_setpoint_proposal(minimum: float, maximum: float) -> float:
+    midpoint = (Decimal(str(minimum)) + Decimal(str(maximum))) / Decimal("2")
+    return _normalize_setpoint_candidate(float(midpoint), minimum, maximum)
+
+
 def _is_unsaved(draft: float, saved: float) -> bool:
     return abs(draft - saved) > 1e-9
 
@@ -2629,6 +3935,42 @@ def initial_output_level(*, mode: str, threshold: float, hysteresis: float, temp
     raise ValueError(f"Unsupported mode: {mode!r}")
 
 
+def _normalize_protection(value: object) -> str:
+    if value is None:
+        return PROTECTION_PROTECTED
+    if value in {PROTECTION_PUBLIC, PROTECTION_PROTECTED}:
+        return str(value)
+    raise ValueError(f"Invalid protection value: {value!r}. Expected '{PROTECTION_PUBLIC}' or '{PROTECTION_PROTECTED}'.")
+
+
+def _normalize_sensor_config(config: SensorConfig) -> SensorConfig:
+    # Older configurations allowed zero for both limits and the saved value.
+    minimum = max(HYSTERESIS_LIMIT_MIN, config.hysteresis_min)
+    maximum = max(minimum, config.hysteresis_max)
+    return replace(
+        config,
+        protection=_normalize_protection(config.protection),
+        hysteresis_min=minimum,
+        hysteresis_max=maximum,
+        hysteresis=_clamp(config.hysteresis, minimum, maximum),
+    )
+
+
+def _sensor_to_persisted_dict(config: SensorConfig) -> dict[str, object]:
+    return {
+        "name": config.name,
+        "output_id": config.output_id,
+        "mode": config.mode,
+        "threshold": config.threshold,
+        "hysteresis": config.hysteresis,
+        "protection": config.protection,
+        "setpoint_min": config.setpoint_min,
+        "setpoint_max": config.setpoint_max,
+        "hysteresis_min": config.hysteresis_min,
+        "hysteresis_max": config.hysteresis_max,
+    }
+
+
 def _validate_setup_access_settings(config: AppConfig) -> tuple[bool, str]:
     setup_code_enabled = config.setup_code_enabled
     setup_code = config.setup_code
@@ -2659,16 +4001,19 @@ def _startup_warning_message(
     no_active_sensors: bool = False,
     ids_mismatch: bool,
     room_name_missing: bool,
+    setpoint_unconfirmed: bool = False,
 ) -> str:
     lines: list[str] = []
     if no_sensors:
-        lines.append("0 Sensoren")
+        lines.append("No sensors detected")
     if no_active_sensors:
-        lines.append("Nur ignoriert")
+        lines.append("Only ignored sensors detected")
     if ids_mismatch:
-        lines.append("IDs anders")
+        lines.append("Sensor IDs differ")
     if room_name_missing:
-        lines.append("Name fehlt")
+        lines.append("Room name missing")
+    if setpoint_unconfirmed:
+        lines.append("Setpoint confirmation required")
     return "\n".join(lines)
 
 
@@ -2738,24 +4083,40 @@ def _resolve_output_label(output_id: str | None, hardware_config: HardwareConfig
 
 def _setup_actions_for_status(status: str) -> tuple[str, ...]:
     if status == "NEU":
-        return ("Name vergeben", "Ignorieren", "Ausgang")
+        return ("Name", "Ignore", "Output", "Setpoint")
     if status == "OK":
-        return ("Beibehalten", "Umbenennen", "Ausgang", "Loeschen")
+        return ("Keep", "Rename", "Output", "Delete", "Limits", "Setpoint")
     if status == "N/A":
-        return ("Loeschen", "Beibehalten", "Ausgang")
+        return ("Delete", "Keep", "Output")
     if status == "IGN":
-        return ("Beibehalten", "Aktivieren", "Ausgang")
-    return ("Beibehalten",)
+        return ("Keep", "Activate", "Output")
+    return ("Keep",)
 
 
-def _visible_setup_actions_for_status(status: str) -> tuple[str, ...]:
+def _visible_setup_actions_for_status(status: str) -> tuple[tuple[str, str], ...]:
     if status == "NEU":
-        return ("Name vergeben",)
+        return (("name", "Name"), ("edit", "Setpoint"))
     if status == "OK":
-        return ("Beibehalten", "Umbenennen")
+        return (
+            ("keep", "Keep"),
+            ("rename", "Rename"),
+            ("protection", "Protection"),
+            ("limits", "Limits"),
+            ("edit", "Setpoint"),
+        )
     if status in {"N/A", "IGN"}:
-        return ("Beibehalten",)
-    return ("Beibehalten",)
+        return (("keep", "Keep"),)
+    return (("keep", "Keep"),)
+
+
+def _visible_status(status: str) -> str:
+    mapping = {
+        "NEU": "NEW",
+        "OK": "OK",
+        "N/A": "N/A",
+        "IGN": "IGN",
+    }
+    return mapping.get(status, status)
 
 
 def _split_sensor_id_lines(sensor_id: str, font: Font, max_width: int) -> list[str]:
@@ -2802,6 +4163,72 @@ def _format_setup_temperature(value: float | None) -> str:
     return f"{value:+.1f}"
 
 
+def _merge_simulated_sensor_overrides(
+    defaults: dict[str, SensorConfig],
+    sensor_overrides: object,
+) -> dict[str, SensorConfig]:
+    if not isinstance(sensor_overrides, dict):
+        return defaults
+    merged = dict(defaults)
+    if merged:
+        template = next(iter(merged.values()))
+    else:
+        template = SensorConfig(
+            sensor_id="template",
+            name="Sensor",
+            output_id="OUT1",
+            mode=HEATING,
+            threshold=20.0,
+            hysteresis=1.0,
+            protection=PROTECTION_PROTECTED,
+        )
+    for sensor_id, raw in sensor_overrides.items():
+        if not isinstance(raw, dict):
+            continue
+        base = merged.get(sensor_id, replace(template, sensor_id=sensor_id))
+        name = raw.get("name", base.name)
+        output_id = raw.get("output_id", base.output_id)
+        mode = raw.get("mode", base.mode)
+        setpoint_min = raw.get("setpoint_min", base.setpoint_min)
+        setpoint_max = raw.get("setpoint_max", base.setpoint_max)
+        hysteresis_min = raw.get("hysteresis_min", base.hysteresis_min)
+        hysteresis_max = raw.get("hysteresis_max", base.hysteresis_max)
+        threshold = raw.get("threshold", base.threshold)
+        hysteresis = raw.get("hysteresis", base.hysteresis)
+        if not isinstance(name, str) or not name.strip():
+            name = base.name
+        if not isinstance(output_id, str) or not output_id.strip():
+            output_id = base.output_id
+        if mode not in {HEATING, COOLING}:
+            mode = base.mode
+        if isinstance(setpoint_min, bool) or not isinstance(setpoint_min, (int, float)):
+            setpoint_min = base.setpoint_min
+        if isinstance(setpoint_max, bool) or not isinstance(setpoint_max, (int, float)):
+            setpoint_max = base.setpoint_max
+        if isinstance(hysteresis_min, bool) or not isinstance(hysteresis_min, (int, float)):
+            hysteresis_min = base.hysteresis_min
+        if isinstance(hysteresis_max, bool) or not isinstance(hysteresis_max, (int, float)):
+            hysteresis_max = base.hysteresis_max
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            threshold = base.threshold
+        if isinstance(hysteresis, bool) or not isinstance(hysteresis, (int, float)):
+            hysteresis = base.hysteresis
+        merged[sensor_id] = replace(
+            base,
+            name=name,
+            output_id=output_id,
+            mode=mode,
+            threshold=float(threshold),
+            hysteresis=float(hysteresis),
+            protection=_normalize_protection(raw.get("protection", base.protection)),
+            setpoint_min=float(setpoint_min),
+            setpoint_max=float(setpoint_max),
+            hysteresis_min=float(hysteresis_min),
+            hysteresis_max=float(hysteresis_max),
+        )
+    return merged
+
+
 def default_hardware_config_path() -> Path:
     return Path(__file__).resolve().parents[1] / "config" / "hardware.yaml"
 
@@ -2817,6 +4244,10 @@ def load_hardware_config_from_file(path: str | Path | None = None) -> HardwareCo
         raise ValueError(f"Invalid YAML in {config_path}: {error}") from error
     if not isinstance(data, dict):
         raise ValueError("Hardware configuration must be a mapping.")
+    return _parse_hardware_outputs(data)
+
+
+def _parse_hardware_outputs(data: dict) -> HardwareConfig:
     outputs_raw = data.get("outputs")
     if not isinstance(outputs_raw, dict):
         raise ValueError("Hardware configuration requires an 'outputs' mapping.")
@@ -2851,7 +4282,7 @@ def load_hardware_config_from_file(path: str | Path | None = None) -> HardwareCo
             if relay_number in relay_numbers:
                 raise ValueError(f"Hardware relay number '{relay_number}' is duplicated.")
             relay_numbers.add(relay_number)
-            display_label = f"Relais {relay_number}"
+            display_label = f"Relay {relay_number}"
         else:
             gpio_count += 1
             if "relay_number" in raw_definition:
@@ -2891,9 +4322,10 @@ def load_fonts() -> tuple[Font, Font, Font]:
     )
 
 
-def build_display(zoom: int = 8) -> Display:
+def build_display(zoom: int = 8, *, backend=None) -> Display:
     font_8, _font_12, font_24 = load_fonts()
-    backend = WindowDisplayBackend(width=128, height=64, zoom=zoom)
+    if backend is None:
+        backend = WindowDisplayBackend(width=128, height=64, zoom=zoom)
     return Display(
         backend=backend,
         regions=[
@@ -2908,29 +4340,100 @@ def simulation_settings_path() -> Path:
     return Path(__file__).resolve().parents[1] / "sim_config" / "tempctrl_app.yaml"
 
 
-def make_hardware_input_adapter() -> QueueInputAdapter:
+def device_i2c_bus() -> str:
+    display = AppSettingsStore(default_hardware_config_path()).load().get("display")
+    if not isinstance(display, dict) or not isinstance(display.get("i2c_bus"), str) or not display["i2c_bus"].strip():
+        raise ValueError("Missing or invalid display.i2c_bus in hardware.yaml.")
+    return display["i2c_bus"].strip()
+
+
+@dataclass(frozen=True)
+class ButtonConfig:
+    gpio: str
+    active_high: bool
+    scan_rate_ms: int
+    debounce_ms: int
+    doubleclick_ms: int
+    longclick_ms: int
+    extralongclick_ms: int
+
+
+def _input_gpio(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"GPIO(?:0|[1-9][0-9]*)", value):
+        raise ValueError("Expected a GPIO name such as GPIO26.")
+    return value
+
+
+def load_button_config(
+    path: Path | None = None, *, simulation: bool = False, active_high: bool | None = None
+) -> ButtonConfig:
+    path = path if path is not None else default_hardware_config_path()
+    return _parse_button(AppSettingsStore(path).load().get("button"), simulation, active_high)
+
+
+def _parse_button(button: object, simulation: bool, active_high: bool | None) -> ButtonConfig:
+    if not isinstance(button, dict):
+        raise ValueError("Missing or invalid hardware button section.")
+    gpio = _input_gpio(button.get("gpio"))
+    if active_high is None:
+        if simulation:
+            sim_path = simulation_settings_path().with_name("input.yaml")
+            active_high = AppSettingsStore(sim_path).load().get("button", {}).get("active_high")
+        else:
+            active_high = button.get("active_high")
+    if not isinstance(active_high, bool):
+        raise ValueError("button.active_high must be true or false.")
+    timings = {}
+    for key in ("scan_rate_ms", "debounce_ms", "doubleclick_ms", "longclick_ms", "extralongclick_ms"):
+        value = button.get(key)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"button.{key} must be a positive integer in milliseconds.")
+        timings[key] = value
+    if not timings["debounce_ms"] < timings["doubleclick_ms"] < timings["longclick_ms"] < timings["extralongclick_ms"]:
+        raise ValueError("Button timings must satisfy debounce < double click < long click < extra long click.")
+    if any(value % timings["scan_rate_ms"] for value in timings.values()):
+        raise ValueError("Button timings must be multiples of scan_rate_ms.")
+    return ButtonConfig(gpio=gpio.strip(), active_high=active_high, **timings)
+
+
+def make_button(button_queue: Queue, config: ButtonConfig) -> object:
+    from Tools.Buttons.ButtonHandler import ButtonHandler
+
+    handler = ButtonHandler(queue2Main=button_queue, scanRate_ms=config.scan_rate_ms)
+    handler.add_button(
+        name="EncoderButton",
+        gpio=config.gpio,
+        polarity=config.active_high,
+        debounce_ms=config.debounce_ms,
+        doubleclick_ms=config.doubleclick_ms,
+        longclick_ms=config.longclick_ms,
+        extralongclick_ms=config.extralongclick_ms,
+    )
+    return handler
+
+
+def make_hardware_input_adapter(*, simulation: bool = True, active_high: bool | None = None) -> QueueInputAdapter:
+    hardware = AppSettingsStore(default_hardware_config_path()).load()
+    config = _parse_button(hardware.get("button"), simulation, active_high)
+    rotary = hardware.get("rotary")
+    if not isinstance(rotary, dict):
+        raise ValueError("Missing rotary section in hardware.yaml.")
+    pin_a = _input_gpio(rotary.get("a"))
+    pin_b = _input_gpio(rotary.get("b"))
+    pins = [pin_a, pin_b, config.gpio]
+    output_pins = {f"GPIO{output.gpio}" for output in _parse_hardware_outputs(hardware).outputs}
+    if len(set(pins)) != len(pins) or output_pins.intersection(pins):
+        raise ValueError("Input and output GPIOs must be distinct.")
+
     def rotary_factory(rotary_queue: Queue) -> object:
         from Tools.RotarySwitch.RotarySwitch import RotarySwitch
-        return RotarySwitch(A="GPIO13", B="GPIO19", Queue2Main=rotary_queue)
+        return RotarySwitch(A=pin_a, B=pin_b, Queue2Main=rotary_queue)
 
-    def button_factory(button_queue: Queue) -> object:
-        from Tools.Buttons.ButtonHandler import ButtonHandler
-        handler = ButtonHandler(queue2Main=button_queue, scanRate_ms=5)
-        handler.add_button(
-            name="EncoderButton",
-            gpio="GPIO26",
-            polarity=True,
-            debounce_ms=30,
-            doubleclick_ms=500,
-            longclick_ms=1000,
-            extralongclick_ms=2000,
-        )
-        return handler
-
-    os.environ.setdefault("PERIPHERY_SIM_CONFIG", str(Path(__file__).resolve().parents[1] / "sim_config" / "tempctrl.txt"))
+    if simulation:
+        os.environ.setdefault("PERIPHERY_SIM_CONFIG", str(Path(__file__).resolve().parents[1] / "sim_config" / "tempctrl.txt"))
     return QueueInputAdapter(
         rotary_factory=rotary_factory,
-        button_factory=button_factory,
+        button_factory=lambda queue: make_button(queue, config),
     )
 
 
@@ -2943,7 +4446,7 @@ def build_windows_simulation_app(
     sensors = {
         "28-000001": SensorConfig(
             sensor_id="28-000001",
-            name="Fenster",
+            name="Window",
             output_id="OUT1",
             mode=HEATING,
             threshold=21.0,
@@ -2967,15 +4470,18 @@ def build_windows_simulation_app(
         ),
     }
     store = AppSettingsStore(settings_path if settings_path is not None else simulation_settings_path())
+    if store.path.resolve() == device_settings_path().resolve():
+        raise ValueError("Simulation requires its own settings file.")
 
     def load_config() -> AppConfig:
         data = store.load()
         return AppConfig(
             room_name=data.get("room_name"),
-            sensors=sensors,
+            sensors=_merge_simulated_sensor_overrides(sensors, data.get("sensors", {})),
             setup_code_enabled=data.get("setup_code_enabled", True),
             setup_code=data.get("setup_code", "1234"),
             ignored_sensor_outputs=data.get("ignored_sensor_outputs", {}),
+            setpoint_confirmed=data.get("setpoint_confirmed", {}),
         )
 
     readings = {
@@ -2992,6 +4498,7 @@ def build_windows_simulation_app(
         read_initial_values=lambda _ids: dict(readings),
         apply_output_levels=output_writer,
         save_room_name=store.update_room_name,
+        save_sensor_config_value=lambda sensor_id, field, value: store.update_sensor_value(sensor_id, field, value),
         editor_small_font=font_12,
     )
     return app, output_writer

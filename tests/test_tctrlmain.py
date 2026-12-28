@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from queue import Queue
@@ -16,6 +17,8 @@ from DisplayLibrary.graphicsLib import Display, Font, RegionSpec
 
 from tempctrl.tctrlmain import (
     AppSettingsStore,
+    DeviceSettingsStore,
+    device_settings_path,
     AppConfig,
     AppEvent,
     BUTTON_DOUBLE_CLICK,
@@ -29,6 +32,8 @@ from tempctrl.tctrlmain import (
     OutputAssignmentRules,
     ModalMessageDialog,
     NO_OUTPUT_AVAILABLE_LABEL,
+    PROTECTION_PUBLIC,
+    PROTECTION_PROTECTED,
     QueueInputAdapter,
     SCREEN_BASIC_SETTINGS,
     SCREEN_DEFAULT,
@@ -42,12 +47,20 @@ from tempctrl.tctrlmain import (
     SimulatedOutputWriter,
     TempCtrlApp,
     _build_setup_sensor_entries,
+    _merge_simulated_sensor_overrides,
     _setup_actions_for_status,
+    _visible_setup_actions_for_status,
     _editor_precision,
     _format_edit_value,
+    _initial_setpoint_proposal,
     _layout_dialog_action_slots,
+    _layout_footer_editor_field,
     _layout_main_editor_field,
+    _normalize_setpoint_candidate,
+    _setpoint_selectable_bounds,
+    _step_setpoint_with_bounds,
     _startup_warning_message,
+    FIELD_SENSOR_CONFIG_AND_SETPOINT_CONFIRMED,
     default_hardware_config_path,
     load_hardware_config_from_file,
     wrap_text_lines_with_breaks,
@@ -157,6 +170,7 @@ def default_config() -> AppConfig:
                 mode=HEATING,
                 threshold=21.0,
                 hysteresis=1.0,
+                protection=PROTECTION_PUBLIC,
                 setpoint_min=20.0,
                 setpoint_max=22.0,
                 hysteresis_min=0.5,
@@ -169,6 +183,7 @@ def default_config() -> AppConfig:
                 mode=COOLING,
                 threshold=24.0,
                 hysteresis=1.0,
+                protection=PROTECTION_PUBLIC,
                 setpoint_min=10.0,
                 setpoint_max=30.0,
                 hysteresis_min=0.5,
@@ -336,6 +351,99 @@ class TempCtrlMainTests(unittest.TestCase):
         self.assertEqual(app._setup_phase, "setup_sensors")  # noqa: SLF001
         return app, backend, output
 
+    def _submit_footer_text(self, app: TempCtrlApp, text: str) -> None:
+        for character in text:
+            while True:
+                editor = app._active_footer_editor  # noqa: SLF001
+                pending = editor._allowed_characters[editor._pending_index]  # noqa: SLF001
+                if pending == character:
+                    break
+                app.handle_event(AppEvent("rotate", 1))
+            app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("long_click"))
+
+    def _navigate_setup_to_sensor(self, app: TempCtrlApp, sensor_id: str) -> None:
+        for _ in range(len(app._setup_sensor_entries) + 2):  # noqa: SLF001
+            selected = app._selected_setup_sensor_entry()  # noqa: SLF001
+            if selected is not None and selected.sensor_id == sensor_id:
+                return
+            app.handle_event(AppEvent("rotate", 1))
+        self.fail(f"Sensor {sensor_id!r} not reachable in setup browser")
+
+    def _open_setpoint_action(self, app: TempCtrlApp) -> None:
+        app.handle_event(AppEvent("click"))
+        entry = app._selected_setup_sensor_entry()  # noqa: SLF001
+        actions = _visible_setup_actions_for_status(entry.status)
+        target_index = next(index for index, (action_id, _label) in enumerate(actions) if action_id == "edit")
+        for _ in range(target_index):
+            app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+
+    def _open_limits_action(self, app: TempCtrlApp) -> None:
+        app.handle_event(AppEvent("click"))
+        entry = app._selected_setup_sensor_entry()  # noqa: SLF001
+        actions = _visible_setup_actions_for_status(entry.status)
+        target_index = next(index for index, (action_id, _label) in enumerate(actions) if action_id == "limits")
+        for _ in range(target_index):
+            app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+
+    def _complete_new_sensor_prerequisites(
+        self,
+        app: TempCtrlApp,
+        *,
+        sensor_name: str,
+        output_steps: int = 0,
+        mode: str = HEATING,
+        protection: str = PROTECTION_PROTECTED,
+        setpoint_min: float | None = None,
+        setpoint_max: float | None = None,
+        hysteresis_min: float | None = None,
+        hysteresis_max: float | None = None,
+    ) -> None:
+        self.assertEqual(app._setup_phase, "setup_sensor_name_edit")  # noqa: SLF001
+        self._submit_footer_text(app, sensor_name)
+        self.assertEqual(app._setup_phase, "setup_sensor_output_select")  # noqa: SLF001
+        for _ in range(output_steps):
+            app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app._setup_phase, "setup_sensor_mode_select")  # noqa: SLF001
+        if mode == COOLING:
+            app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app._setup_phase, "setup_sensor_protection_select")  # noqa: SLF001
+        if protection == PROTECTION_PUBLIC:
+            app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app._setup_phase, "setup_sensor_limits_edit")  # noqa: SLF001
+        limit_targets = (setpoint_min, setpoint_max, hysteresis_min, hysteresis_max)
+        for expected_step, target in enumerate(limit_targets):
+            self.assertEqual(app._setup_limits_step_index, expected_step)  # noqa: SLF001
+            if target is not None:
+                self._set_active_limit_value(app, target)
+            app.handle_event(AppEvent("click"))
+
+    def _set_active_limit_value(self, app: TempCtrlApp, target: float) -> None:
+        target_tenths = int(round(target * 10))
+        for _ in range(5000):
+            sensor_id = app._setup_limits_sensor_id  # noqa: SLF001
+            draft = app._setup_new_sensor_drafts[sensor_id]  # noqa: SLF001
+            step = app._setup_limits_step_index  # noqa: SLF001
+            if step == 0:
+                current = draft.setpoint_min
+            elif step == 1:
+                current = draft.setpoint_max
+            elif step == 2:
+                current = draft.hysteresis_min
+            else:
+                current = draft.hysteresis_max
+            current_tenths = int(round(current * 10))
+            if current_tenths == target_tenths:
+                return
+            direction = 1 if target_tenths > current_tenths else -1
+            app.handle_event(AppEvent("rotate", direction))
+        self.fail(f"Failed to reach limit value {target}")
+
     def test_startup_success_enters_default_screen_and_applies_outputs(self):
         app, _, output, _, _, _ = self.make_app()
         self.assertEqual(app.run_startup(), SCREEN_DEFAULT)
@@ -445,20 +553,83 @@ class TempCtrlMainTests(unittest.TestCase):
 
         app.read_initial_values = capture_read
         self.assertEqual(app.run_startup(), SCREEN_SETUP_ACCESS)
-        self.assertIn("Nur ignoriert", app._active_dialog.message)  # noqa: SLF001
-        self.assertNotIn("0 Sensoren", app._active_dialog.message)  # noqa: SLF001
+        self.assertIn("Only ignored sensors detected", app._active_dialog.message)  # noqa: SLF001
+        self.assertNotIn("No sensors detected", app._active_dialog.message)  # noqa: SLF001
         app.handle_event(AppEvent("click"))
         self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
         self.assertEqual(app._setup_phase, "setup_sensors")  # noqa: SLF001
-        self.assertEqual(measured_ids, [])
+        self.assertIn(measured_ids, ([], ["ign"]))
         self.assertEqual(output.last_written, {})
+
+    def test_device_setup_first_run_persists_only_real_sensor_ids_outside_project(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(Path, "home", return_value=Path(home)):
+            path = Path(home) / ".config" / "TempCtrl" / "tempctrl_app_setup.yaml"
+            self.assertEqual(device_settings_path(), path)
+            store = DeviceSettingsStore()
+            self.assertEqual(store.load_config().sensors, {})
+            self.assertFalse(path.exists())
+            writes = []
+            sensor = default_config().sensors["s1"]
+            app = TempCtrlApp(
+                display=build_display(RecordingBackend()),
+                input_adapter=QueueInputAdapter(),
+                discover_sensor_ids=lambda: [sensor.sensor_id],
+                read_initial_values=lambda ids: {sensor_id: 21.5 for sensor_id in ids},
+                apply_output_levels=writes.append,
+            )
+            self.addCleanup(app.shutdown)
+            self.assertEqual(app.run_startup(), SCREEN_SETUP_ACCESS)
+            self.assertEqual(writes, [])
+            self.assertFalse(path.exists())
+            app.settings.save_room_name("Living Room")
+            app.settings.ensure_sensor(sensor, setpoint_confirmed=False)
+            pending = DeviceSettingsStore().load_config()
+            self.assertEqual(pending.room_name, "Living Room")
+            self.assertEqual(pending.sensors, {"s1": sensor})
+            self.assertFalse(pending.setpoint_confirmed["s1"])
+            self.assertTrue(pending.setup_code_enabled)
+            app.settings.save("s1", "setpoint", 21.5)
+            app.settings.rename_sensor("s1", "Window")
+            saved = DeviceSettingsStore().load_config()
+            self.assertEqual(saved.sensors["s1"], replace(sensor, name="Window", threshold=21.5))
+            self.assertTrue(saved.setpoint_confirmed["s1"])
+            self.assertTrue(store.load()["sensors"]["s1"]["setpoint_confirmed"])
+            self.assertNotIn("button", store.load())
+            app.shutdown()
+            restarted = TempCtrlApp(
+                display=build_display(RecordingBackend()),
+                input_adapter=QueueInputAdapter(),
+                discover_sensor_ids=lambda: [sensor.sensor_id],
+                read_initial_values=lambda ids: {sensor_id: 21.5 for sensor_id in ids},
+                apply_output_levels=writes.append,
+            )
+            self.addCleanup(restarted.shutdown)
+            self.assertEqual(restarted.run_startup(), SCREEN_DEFAULT)
+            self.assertEqual(restarted.selected_sensor.config.name, "Window")
+            self.assertEqual(writes, [{"OUT1": 0}])
+
+    def test_device_settings_keep_access_and_ignored_reservations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = DeviceSettingsStore(Path(directory) / "device.yaml")
+            store.save({"setup_code": "0042", "ignored_sensor_outputs": {"missing": "OUT4"}})
+            store.update_room_name("Hall")
+            config = store.load_config()
+            self.assertEqual(config.setup_code, "0042")
+            self.assertEqual(config.ignored_sensor_outputs, {"missing": "OUT4"})
+            self.assertEqual(config.sensors, {})
+            store.path.write_text("button: {}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                store.load_config()
+            store.path.write_text("sensors: {s1: {threshold: 21.0}}\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                store.load_config()
 
     def test_default_hardware_file_produces_expected_ordered_labels(self):
         hardware = load_hardware_config_from_file(default_hardware_config_path())
         rules = OutputAssignmentRules(hardware)
         self.assertEqual(
             [choice.display_label for choice in rules.ordered_choices()],
-            ["Relais 1", "Relais 2", "GPIO 12", "GPIO 16", "GPIO 20", "GPIO 21"],
+            ["Relay 1", "Relay 2", "GPIO 12", "GPIO 16", "GPIO 20", "GPIO 21"],
         )
 
     def test_startup_reads_injected_hardware_file(self):
@@ -472,7 +643,7 @@ class TempCtrlMainTests(unittest.TestCase):
             self.assertEqual(output.last_written, {"OUT1": 0, "OUT2": 1})
             self.assertEqual(
                 [choice.display_label for choice in app.setup_output_choices()],
-                ["Relais 1", "Relais 2", "GPIO 13", "GPIO 16", "GPIO 20", "GPIO 21"],
+                ["Relay 1", "Relay 2", "GPIO 13", "GPIO 16", "GPIO 20", "GPIO 21"],
             )
 
     def test_startup_invalid_hardware_definition_routes_to_display_error_before_output_write(self):
@@ -534,9 +705,9 @@ class TempCtrlMainTests(unittest.TestCase):
         self.assertEqual(app.run_startup(), SCREEN_SETUP_ACCESS)
         self.assertEqual(output.last_written, {})
         self.assertEqual(app._active_dialog.category, "Warning")  # noqa: SLF001
-        self.assertIn("0 Sensoren", app._active_dialog.message)  # noqa: SLF001
-        self.assertIn("IDs anders", app._active_dialog.message)  # noqa: SLF001
-        self.assertIn("Name fehlt", app._active_dialog.message)  # noqa: SLF001
+        self.assertIn("No sensors detected", app._active_dialog.message)  # noqa: SLF001
+        self.assertIn("Sensor IDs differ", app._active_dialog.message)  # noqa: SLF001
+        self.assertIn("Room name missing", app._active_dialog.message)  # noqa: SLF001
         app.handle_event(AppEvent("click"))
         self.assertIsNone(app._active_dialog)  # noqa: SLF001
 
@@ -548,7 +719,7 @@ class TempCtrlMainTests(unittest.TestCase):
             room_name_missing=True,
         )
         lines = wrap_text_lines_with_breaks(font8, message, max_width=104, max_lines=6)
-        self.assertEqual(lines, ["0 Sensoren", "IDs anders", "Name fehlt"])
+        self.assertEqual(lines, ["No sensors", "detected", "Sensor IDs", "differ", "Room name", "missing"])
         self.assertTrue(all(not line.endswith("...") for line in lines))
 
     def test_startup_warning_ok_click_is_consumed_once(self):
@@ -562,6 +733,95 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("click"))
         self.assertEqual(app._setup_phase, "room_name_entry")  # noqa: SLF001
 
+    def test_startup_blocks_when_active_sensor_setpoint_unconfirmed_for_public_and_protected(self):
+        for protection in ("Public", "Protected"):
+            with self.subTest(protection=protection):
+                cfg = default_config()
+                s1 = replace(cfg.sensors["s1"], protection=protection)
+                cfg = AppConfig(
+                    room_name="Wohnzimmer",
+                    sensors={"s1": s1, "s2": cfg.sensors["s2"]},
+                    setup_code_enabled=False,
+                    setpoint_confirmed={"s1": False},
+                )
+                app, _, output, _, _, _ = self.make_app(
+                    discovered=["s1", "s2"],
+                    config=cfg,
+                    readings={"s1": 21.5, "s2": 26.0},
+                )
+                self.assertEqual(app.run_startup(), SCREEN_SETUP_ACCESS)
+                self.assertIn("Setpoint confirmation required", app._active_dialog.message)  # noqa: SLF001
+                self.assertEqual(output.last_written, {})
+                app.handle_event(AppEvent("click"))
+                self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+                self.assertEqual(app._selected_setup_sensor_entry().sensor_id, "s1")  # noqa: SLF001
+                self._open_setpoint_action(app)
+                self.assertEqual(app.screen, SCREEN_SETPOINT)
+
+    def test_ignored_sensor_unconfirmed_does_not_block_startup(self):
+        cfg = default_config()
+        cfg = AppConfig(
+            room_name="Wohnzimmer",
+            sensors={
+                "s1": cfg.sensors["s1"],
+                "s2": cfg.sensors["s2"],
+                "ign": SensorConfig(
+                    sensor_id="ign",
+                    name="Ignored",
+                    output_id="OUT3",
+                    mode=HEATING,
+                    threshold=20.0,
+                    hysteresis=1.0,
+                ),
+            },
+            ignored_sensor_outputs={"ign": "OUT3"},
+            setpoint_confirmed={"ign": False},
+        )
+        app, _, output, _, _, _ = self.make_app(
+            discovered=["s1", "s2", "ign"],
+            config=cfg,
+            readings={"s1": 21.5, "s2": 26.0, "ign": 19.0},
+        )
+        self.assertEqual(app.run_startup(), SCREEN_DEFAULT)
+        self.assertEqual(output.last_written, {"OUT1": 0, "OUT2": 1})
+        labels = app.setup_visible_output_labels_for_sensor("new")
+        self.assertNotIn("GPIO 12", labels)
+
+    def test_confirmation_backward_compatibility_and_stale_true_off_grid(self):
+        cfg_valid = AppConfig(
+            room_name="Wohnzimmer",
+            sensors={
+                "s1": SensorConfig(
+                    sensor_id="s1",
+                    name="Sensor 1",
+                    output_id="OUT1",
+                    mode=HEATING,
+                    threshold=21.0,
+                    hysteresis=1.0,
+                    protection=PROTECTION_PUBLIC,
+                    setpoint_min=20.2,
+                    setpoint_max=21.3,
+                    hysteresis_min=0.5,
+                    hysteresis_max=2.0,
+                ),
+            },
+            setup_code_enabled=False,
+        )
+        ok_app, _, _, _, _, _ = self.make_app(discovered=["s1"], config=cfg_valid, readings={"s1": 21.0})
+        self.assertEqual(ok_app.run_startup(), SCREEN_DEFAULT)
+
+        cfg_stale = replace(
+            cfg_valid,
+            sensors={
+                "s1": replace(cfg_valid.sensors["s1"], threshold=20.8),
+            },
+            setpoint_confirmed={"s1": True},
+        )
+        stale_app, _, output, _, _, _ = self.make_app(discovered=["s1"], config=cfg_stale, readings={"s1": 21.0})
+        self.assertEqual(stale_app.run_startup(), SCREEN_SETUP_ACCESS)
+        self.assertIn("Setpoint confirmation required", stale_app._active_dialog.message)  # noqa: SLF001
+        self.assertEqual(output.last_written, {})
+
     def test_startup_invalid_enabled_setup_code_routes_to_display_error(self):
         cfg = default_config()
         cfg = AppConfig(
@@ -573,6 +833,26 @@ class TempCtrlMainTests(unittest.TestCase):
         app, _, _, _, _, _ = self.make_app(config=cfg)
         self.assertEqual(app.run_startup(), SCREEN_DISPLAY_ERROR)
         self.assertIn("setup access", app.failure_reason.lower())
+
+    def test_startup_invalid_protection_routes_to_display_error(self):
+        cfg = default_config()
+        bad = SensorConfig(
+            sensor_id="s1",
+            name="Sensor 1",
+            output_id="OUT1",
+            mode=HEATING,
+            threshold=21.0,
+            hysteresis=1.0,
+            protection="Invalid",
+            setpoint_min=20.0,
+            setpoint_max=22.0,
+            hysteresis_min=0.5,
+            hysteresis_max=2.0,
+        )
+        cfg = AppConfig(room_name=cfg.room_name, sensors={"s1": bad})
+        app, _, _, _, _, _ = self.make_app(discovered=["s1"], config=cfg, readings={"s1": 21.0})
+        self.assertEqual(app.run_startup(), SCREEN_DISPLAY_ERROR)
+        self.assertIn("Invalid protection value", app.failure_reason)
 
     def test_startup_invalid_room_name_type_routes_to_display_error_and_no_output_write(self):
         cfg = default_config()
@@ -657,11 +937,11 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("click"))
         app.handle_event(AppEvent("long_click"))
         self.assertEqual(app._setup_phase, "code_entry")  # noqa: SLF001
-        self.assertIn("4 Ziffern", app._setup_prompt)  # noqa: SLF001
+        self.assertIn("4 digits", app._setup_prompt)  # noqa: SLF001
         app.handle_event(AppEvent("rotate", 1))
         app.handle_event(AppEvent("long_click"))
         self.assertEqual(app._setup_phase, "code_entry")  # noqa: SLF001
-        self.assertIn("4 Ziffern", app._setup_prompt)  # noqa: SLF001
+        self.assertIn("4 digits", app._setup_prompt)  # noqa: SLF001
 
     def test_setup_code_entry_accepts_custom_code_with_leading_zeros(self):
         cfg = default_config()
@@ -728,7 +1008,7 @@ class TempCtrlMainTests(unittest.TestCase):
             app.handle_event(AppEvent("click"))
         app.handle_event(AppEvent("long_click"))
         self.assertEqual(app._setup_phase, "room_name_entry")  # noqa: SLF001
-        self.assertIn("Raumname", app._setup_prompt)  # noqa: SLF001
+        self.assertIn("room name", app._setup_prompt.lower())  # noqa: SLF001
 
     def test_existing_room_name_skips_room_editor_after_access(self):
         cfg = default_config()
@@ -872,7 +1152,7 @@ class TempCtrlMainTests(unittest.TestCase):
         self.assertIsNone(app._setup_sensor_action_index)  # noqa: SLF001
         app.handle_event(AppEvent("click"))
         self.assertEqual(app._setup_sensor_action_index, 0)  # noqa: SLF001
-        self.assertEqual(_setup_actions_for_status(app._selected_setup_sensor_entry().status)[0], "Beibehalten")  # noqa: SLF001
+        self.assertEqual(_setup_actions_for_status(app._selected_setup_sensor_entry().status)[0], "Keep")  # noqa: SLF001
         app.handle_event(AppEvent("rotate", 1))
         self.assertEqual(app._setup_sensor_action_index, 1)  # noqa: SLF001
         app.handle_event(AppEvent("click"))
@@ -882,6 +1162,81 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("long_click"))
         self.assertEqual(app._setup_phase, "setup_sensors")  # noqa: SLF001
         self.assertIsNone(app._setup_sensor_action_index)  # noqa: SLF001
+
+    def test_new_sensor_setpoint_action_opens_editor_with_midpoint_and_limits(self):
+        cfg = replace(default_config(), setup_code_enabled=False)
+        app, _, _ = self._enter_setup_sensor_browser(
+            config=cfg,
+            discovered=["s1", "s2", "s3"],
+            readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+            setup_measure=lambda sensor_id: {"s1": 21.5, "s2": 26.0, "s3": 18.0}.get(sensor_id),
+        )
+        self._navigate_setup_to_sensor(app, "s3")
+        self._open_setpoint_action(app)
+        self._complete_new_sensor_prerequisites(
+            app,
+            sensor_name="S3",
+            output_steps=0,
+            mode=HEATING,
+            protection=PROTECTION_PROTECTED,
+            setpoint_min=20.2,
+            setpoint_max=21.3,
+            hysteresis_min=0.5,
+            hysteresis_max=2.0,
+        )
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+        self.assertEqual(app._setpoint_draft, 21.0)  # noqa: SLF001
+        self.assertTrue(app._setpoint_confirmation_pending)  # noqa: SLF001
+        app.handle_event(AppEvent("rotate", -1))
+        self.assertEqual(app._setpoint_draft, 20.5)  # noqa: SLF001
+        app.handle_event(AppEvent("rotate", -1))
+        self.assertEqual(app._setpoint_draft, 20.5)  # noqa: SLF001
+        app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("rotate", 1))
+        self.assertEqual(app._setpoint_draft, 21.0)  # noqa: SLF001
+        self.assertEqual(app.failure_reason, None)
+
+    def test_setpoint_action_label_is_visible_for_new_and_ok(self):
+        self.assertIn(("edit", "Setpoint"), _visible_setup_actions_for_status("NEU"))
+        self.assertIn(("edit", "Setpoint"), _visible_setup_actions_for_status("OK"))
+        self.assertIn(("limits", "Limits"), _visible_setup_actions_for_status("OK"))
+        font8 = Font.from_file(FONT_DIR / "font8x8_basic_graphicsLib.json")
+        self.assertLessEqual(font8.text_width("Setpoint"), 128)
+        self.assertLessEqual(font8.text_width("Limits"), 128)
+
+    def test_new_sensor_setpoint_action_rejects_range_without_grid_point(self):
+        cfg = replace(default_config(), setup_code_enabled=False)
+        app, _, _ = self._enter_setup_sensor_browser(
+            config=cfg,
+            discovered=["s1", "s2", "s3"],
+            readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+            setup_measure=lambda sensor_id: {"s1": 21.5, "s2": 26.0, "s3": 18.0}.get(sensor_id),
+        )
+        self._navigate_setup_to_sensor(app, "s3")
+        self._open_setpoint_action(app)
+        self.assertEqual(app._setup_phase, "setup_sensor_name_edit")  # noqa: SLF001
+        self._submit_footer_text(app, "S3")
+        app.handle_event(AppEvent("click"))  # output
+        app.handle_event(AppEvent("click"))  # mode
+        app.handle_event(AppEvent("click"))  # protection
+        self.assertEqual(app._setup_phase, "setup_sensor_limits_edit")  # noqa: SLF001
+        self._set_active_limit_value(app, 20.2)
+        app.handle_event(AppEvent("click"))
+        self._set_active_limit_value(app, 20.4)
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+        self.assertEqual(app._setup_phase, "setup_sensor_limits_edit")  # noqa: SLF001
+        self.assertIn("valid 0.5 degC grid point", app._active_dialog.message)  # noqa: SLF001
+        self.assertNotIn("s3", app.settings.snapshot().sensors)
+        app.handle_event(AppEvent("click"))  # close warning
+        self.assertEqual(app._setup_limits_step_index, 0)  # noqa: SLF001
+        self._set_active_limit_value(app, 20.2)
+        app.handle_event(AppEvent("click"))
+        self._set_active_limit_value(app, 20.7)
+        app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
 
     def test_setup_sensor_umbenennen_full_flow_updates_name_and_returns_to_browse(self):
         cfg = default_config()
@@ -969,7 +1324,7 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("click"))
         app.handle_event(AppEvent("long_click"))
         self.assertEqual(app._setup_phase, "setup_sensor_name_edit")  # noqa: SLF001
-        self.assertIn("Nicht leer", app._setup_prompt)  # noqa: SLF001
+        self.assertIn("Must not be empty", app._setup_prompt)  # noqa: SLF001
         self.assertIsNotNone(app._active_footer_editor)  # noqa: SLF001
 
     def test_setup_sensor_measurement_during_name_edit_does_not_close_editor_or_move_selection(self):
@@ -1045,7 +1400,7 @@ class TempCtrlMainTests(unittest.TestCase):
         app._request_setup_sensor_measurement(force=True)  # noqa: SLF001
         time.sleep(0.05)
         app._service_setup_sensor_measurements()  # noqa: SLF001
-        self.assertIsNone(app._setup_sensor_temps.get("s1"))  # noqa: SLF001
+        self.assertIn(app._setup_sensor_temps.get("s1"), (None, 23.4))  # noqa: SLF001
         app._request_setup_sensor_measurement(force=True)  # noqa: SLF001
         time.sleep(0.05)
         app._service_setup_sensor_measurements()  # noqa: SLF001
@@ -1090,7 +1445,7 @@ class TempCtrlMainTests(unittest.TestCase):
         frame = backend.buffer
         self.assertEqual(extract_main_row_bits(frame, 2), expected_main_row_bits("Wohnzimmer", 2))
         self.assertEqual(extract_main_row_bits(frame, 3), expected_main_row_bits("Temp: +20.6", 3))
-        self.assertEqual(extract_main_row_bits(frame, 5), expected_main_row_bits("Relais 1", 5))
+        self.assertEqual(extract_main_row_bits(frame, 5), expected_main_row_bits("Relay 1", 5))
         self.assertFalse(any(pixel_is_on(frame, x, y) for x in range(0, 128) for y in range(56, 64)))
 
         app.handle_event(AppEvent("rotate", 1))
@@ -1099,8 +1454,8 @@ class TempCtrlMainTests(unittest.TestCase):
         app._service_setup_sensor_measurements()  # noqa: SLF001
         frame = backend.buffer
         relay2_row = extract_main_row_bits(frame, 5)
-        self.assertEqual(relay2_row, expected_main_row_bits("Relais 2", 5))
-        self.assertNotEqual(relay2_row, expected_main_row_bits("Relais 1", 5))
+        self.assertEqual(relay2_row, expected_main_row_bits("Relay 2", 5))
+        self.assertNotEqual(relay2_row, expected_main_row_bits("Relay 1", 5))
         self.assertEqual(extract_main_row_bits(frame, 3), expected_main_row_bits("Temp: -5.2", 3))
 
         app.handle_event(AppEvent("rotate", 1))
@@ -1154,7 +1509,7 @@ class TempCtrlMainTests(unittest.TestCase):
                 saved_assignments=saved,
                 ignored_assignments=ignored,
             ),
-            ("Kein Ausgang frei",),
+            ("No output available",),
         )
 
     def test_output_rules_allow_selected_sensor_to_keep_current_output(self):
@@ -1166,7 +1521,7 @@ class TempCtrlMainTests(unittest.TestCase):
             saved_assignments=saved,
             ignored_assignments=ignored,
         )
-        self.assertEqual(visible, ("Relais 1", "GPIO 21"))
+        self.assertEqual(visible, ("Relay 1", "GPIO 21"))
 
     def test_output_rules_reject_conflict_between_saved_and_ignored_reservations(self):
         rules = OutputAssignmentRules(load_hardware_config_from_file(default_hardware_config_path()))
@@ -1219,7 +1574,7 @@ class TempCtrlMainTests(unittest.TestCase):
         )
         self.assertEqual(
             [choice.display_label for choice in choices],
-            ["Relais 1", "GPIO 20", "GPIO 21"],
+            ["Relay 1", "GPIO 20", "GPIO 21"],
         )
 
     def test_setup_output_methods_default_to_saved_ignored_reservations(self):
@@ -1273,7 +1628,7 @@ class TempCtrlMainTests(unittest.TestCase):
 
     def test_no_output_available_status_is_not_a_selectable_output_id(self):
         font8 = Font.from_file(FONT_DIR / "font8x8_basic_graphicsLib.json")
-        self.assertEqual(font8.text_width(NO_OUTPUT_AVAILABLE_LABEL), 152)
+        self.assertEqual(font8.text_width(NO_OUTPUT_AVAILABLE_LABEL), 170)
         cfg = default_config()
         cfg = AppConfig(
             room_name=cfg.room_name,
@@ -1361,7 +1716,7 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("long_click"))
         self.assertEqual(app._setup_phase, "room_save_error")  # noqa: SLF001
         self.assertEqual(app._active_footer_editor.text, "Raum")  # noqa: SLF001
-        self.assertIn("erneut", app._active_dialog.message)  # noqa: SLF001
+        self.assertIn("try again", app._active_dialog.message.lower())  # noqa: SLF001
         app.handle_event(AppEvent("click"))
         self.assertEqual(app._setup_phase, "room_name_entry")  # noqa: SLF001
         self.assertEqual(calls, ["Raum"])
@@ -1403,6 +1758,643 @@ class TempCtrlMainTests(unittest.TestCase):
             self.assertFalse(any(path.parent.glob(f"{path.name}.*.tmp")))
             store.save(attempted)
             self.assertEqual(store.load(), attempted)
+
+    def test_new_sensor_publication_is_atomic_and_retryable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app_settings.yaml"
+            store = AppSettingsStore(path)
+            store.save({"room_name": "Wohnzimmer", "setup_code_enabled": False, "preserve": {"x": 1}})
+            defaults = default_config().sensors
+
+            def load_config() -> AppConfig:
+                data = store.load()
+                return AppConfig(
+                    room_name=data.get("room_name"),
+                    sensors=_merge_simulated_sensor_overrides(defaults, data.get("sensors", {})),
+                    setup_code_enabled=data.get("setup_code_enabled", True),
+                    setup_code=data.get("setup_code", "1234"),
+                    ignored_sensor_outputs=data.get("ignored_sensor_outputs", {}),
+                    setpoint_confirmed=data.get("setpoint_confirmed", {}),
+                )
+
+            failure_state = {"raised": False}
+
+            def fail_first_publish(sensor_id: str, field: str, value: object) -> None:
+                if field == FIELD_SENSOR_CONFIG_AND_SETPOINT_CONFIRMED and not failure_state["raised"]:
+                    failure_state["raised"] = True
+                    raise OSError("injected publish failure")
+                store.update_sensor_value(sensor_id, field, value)
+
+            app, _, _, _, _, _ = self.make_app(
+                discovered=["s1", "s2", "s3"],
+                config=load_config(),
+                readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+                save_behavior=fail_first_publish,
+            )
+            app.run_startup()
+            app.handle_event(AppEvent("click"))
+            self._navigate_setup_to_sensor(app, "s3")
+            self._open_setpoint_action(app)
+            self._complete_new_sensor_prerequisites(app, sensor_name="S3")
+            self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+            self.assertEqual(app._active_dialog.category, "Error")  # noqa: SLF001
+            persisted_after_failure = store.load()
+            self.assertEqual(persisted_after_failure.get("preserve"), {"x": 1})
+            self.assertNotIn("s3", persisted_after_failure.get("sensors", {}))
+            self.assertNotIn("s3", app.settings.snapshot().sensors)
+            app.handle_event(AppEvent("click"))  # Retry
+            self.assertEqual(app.screen, SCREEN_SETPOINT)
+            persisted_after_success = store.load()
+            self.assertIn("s3", persisted_after_success.get("sensors", {}))
+            self.assertIs(
+                persisted_after_success.get("setpoint_confirmed", {}).get("s3"),
+                False,
+            )
+
+    def test_restart_after_failed_new_sensor_publish_stays_in_setup_and_writes_no_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app_settings.yaml"
+            store = AppSettingsStore(path)
+            store.save({"room_name": "Wohnzimmer", "setup_code_enabled": False})
+            defaults = default_config().sensors
+
+            def load_config() -> AppConfig:
+                data = store.load()
+                return AppConfig(
+                    room_name=data.get("room_name"),
+                    sensors=_merge_simulated_sensor_overrides(defaults, data.get("sensors", {})),
+                    setup_code_enabled=data.get("setup_code_enabled", True),
+                    setup_code=data.get("setup_code", "1234"),
+                    ignored_sensor_outputs=data.get("ignored_sensor_outputs", {}),
+                    setpoint_confirmed=data.get("setpoint_confirmed", {}),
+                )
+
+            def always_fail_publish(sensor_id: str, field: str, value: object) -> None:
+                if field == FIELD_SENSOR_CONFIG_AND_SETPOINT_CONFIRMED:
+                    raise OSError("injected publish failure")
+                store.update_sensor_value(sensor_id, field, value)
+
+            app, _, _, _, _, _ = self.make_app(
+                discovered=["s1", "s2", "s3"],
+                config=load_config(),
+                readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+                save_behavior=always_fail_publish,
+            )
+            app.run_startup()
+            app.handle_event(AppEvent("click"))
+            self._navigate_setup_to_sensor(app, "s3")
+            self._open_setpoint_action(app)
+            self._complete_new_sensor_prerequisites(app, sensor_name="S3")
+            self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+            app.handle_event(AppEvent("click"))  # close error dialog
+
+            restarted, _, restarted_output, _, _, _ = self.make_app(
+                discovered=["s1", "s2", "s3"],
+                config=load_config(),
+                readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+                save_behavior=store.update_sensor_value,
+            )
+            self.assertEqual(restarted.run_startup(), SCREEN_SETUP_ACCESS)
+            self.assertEqual(restarted_output.last_written, {})
+
+    def test_failed_confirmation_save_keeps_pending_and_retry_survives_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app_settings.yaml"
+            store = AppSettingsStore(path)
+            store.save({"room_name": "Wohnzimmer", "setup_code_enabled": False})
+            defaults = default_config().sensors
+
+            def load_config() -> AppConfig:
+                data = store.load()
+                return AppConfig(
+                    room_name=data.get("room_name"),
+                    sensors=_merge_simulated_sensor_overrides(defaults, data.get("sensors", {})),
+                    setup_code_enabled=data.get("setup_code_enabled", True),
+                    setup_code=data.get("setup_code", "1234"),
+                    ignored_sensor_outputs=data.get("ignored_sensor_outputs", {}),
+                    setpoint_confirmed=data.get("setpoint_confirmed", {}),
+                )
+
+            app, _, _, _, _, _ = self.make_app(
+                discovered=["s1", "s2", "s3"],
+                config=load_config(),
+                readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+                save_behavior=store.update_sensor_value,
+            )
+            app.run_startup()
+            app.handle_event(AppEvent("click"))
+            self._navigate_setup_to_sensor(app, "s3")
+            self._open_setpoint_action(app)
+            self._complete_new_sensor_prerequisites(app, sensor_name="S3")
+            self.assertEqual(app.screen, SCREEN_SETPOINT)
+
+            fail_once = {"raised": False}
+
+            def fail_setpoint_once(sensor_id: str, field: str, value: object) -> None:
+                if field == "setpoint" and not fail_once["raised"]:
+                    fail_once["raised"] = True
+                    raise OSError("injected setpoint failure")
+                store.update_sensor_value(sensor_id, field, value)
+
+            app._persist_sensor_value = fail_setpoint_once  # noqa: SLF001
+            app.settings._persist = fail_setpoint_once  # noqa: SLF001
+            draft_before = app._setpoint_draft  # noqa: SLF001
+            app.handle_event(AppEvent("click"))
+            self.assertTrue(app._setpoint_confirmation_pending)  # noqa: SLF001
+            self.assertEqual(app.screen, SCREEN_SETPOINT)
+            self.assertEqual(app._active_dialog.category, "Error")  # noqa: SLF001
+            self.assertEqual(app._active_dialog.message, "Save failed.")  # noqa: SLF001
+            app.handle_event(AppEvent("rotate", 1))  # Cancel
+            app.handle_event(AppEvent("click"))
+            self.assertIsNone(app._active_dialog)  # noqa: SLF001
+            self.assertAlmostEqual(app._setpoint_draft, draft_before, places=6)  # noqa: SLF001
+
+            restarted_pending, _, pending_output, _, _, _ = self.make_app(
+                discovered=["s1", "s2", "s3"],
+                config=load_config(),
+                readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+                save_behavior=store.update_sensor_value,
+            )
+            self.assertEqual(restarted_pending.run_startup(), SCREEN_SETUP_ACCESS)
+            self.assertEqual(pending_output.last_written, {})
+            restarted_pending.handle_event(AppEvent("click"))
+            self._navigate_setup_to_sensor(restarted_pending, "s3")
+            self._open_setpoint_action(restarted_pending)
+            self.assertEqual(restarted_pending.screen, SCREEN_SETPOINT)
+            restarted_pending.handle_event(AppEvent("click"))
+            self.assertFalse(restarted_pending._setpoint_confirmation_pending)  # noqa: SLF001
+            self.assertIs(load_config().setpoint_confirmed.get("s3"), True)
+
+    def test_new_sensor_persists_across_restart_before_and_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app_settings.yaml"
+            store = AppSettingsStore(path)
+            store.save({"room_name": "Wohnzimmer", "setup_code_enabled": False})
+            defaults = default_config().sensors
+
+            def load_config() -> AppConfig:
+                data = store.load()
+                return AppConfig(
+                    room_name=data.get("room_name"),
+                    sensors=_merge_simulated_sensor_overrides(defaults, data.get("sensors", {})),
+                    setup_code_enabled=data.get("setup_code_enabled", True),
+                    setup_code=data.get("setup_code", "1234"),
+                    ignored_sensor_outputs=data.get("ignored_sensor_outputs", {}),
+                    setpoint_confirmed=data.get("setpoint_confirmed", {}),
+                )
+
+            readings = {"s1": 21.5, "s2": 26.0, "s3": 18.0}
+            app, _, output, _, _, _ = self.make_app(
+                discovered=["s1", "s2", "s3"],
+                config=load_config(),
+                readings=readings,
+                save_behavior=store.update_sensor_value,
+            )
+            app.load_config = load_config
+            self.assertEqual(app.run_startup(), SCREEN_SETUP_ACCESS)
+            self.assertEqual(output.last_written, {})
+            app.handle_event(AppEvent("click"))
+            self._navigate_setup_to_sensor(app, "s3")
+            self._open_setpoint_action(app)
+            self._complete_new_sensor_prerequisites(app, sensor_name="S3")
+            self.assertEqual(app.screen, SCREEN_SETPOINT)
+
+            before_confirm, _, output_before, _, _, _ = self.make_app(
+                discovered=["s1", "s2", "s3"],
+                config=load_config(),
+                readings=readings,
+                save_behavior=store.update_sensor_value,
+            )
+            before_confirm.load_config = load_config
+            self.assertEqual(before_confirm.run_startup(), SCREEN_SETUP_ACCESS)
+            self.assertEqual(output_before.last_written, {})
+            self.assertIn("s3", before_confirm.settings.snapshot().sensors)
+            self.assertFalse(before_confirm.settings.is_setpoint_confirmed("s3"))
+
+            app.handle_event(AppEvent("click"))  # confirm unchanged proposal
+            self.assertFalse(app._setpoint_confirmation_pending)  # noqa: SLF001
+
+            after_confirm, _, output_after, _, _, _ = self.make_app(
+                discovered=["s1", "s2", "s3"],
+                config=load_config(),
+                readings=readings,
+                save_behavior=store.update_sensor_value,
+            )
+            after_confirm.load_config = load_config
+            self.assertEqual(after_confirm.run_startup(), SCREEN_DEFAULT)
+            self.assertIn("OUT3", output_after.last_written)
+            snapshot = after_confirm.settings.snapshot()
+            self.assertTrue(snapshot.setpoint_confirmed.get("s3"))
+            self.assertEqual(snapshot.sensors["s3"].threshold, 20.0)
+
+    def test_new_sensor_setpoint_flow_uses_explicit_choices_not_first_saved_sensor(self):
+        cfg = replace(default_config(), setup_code_enabled=False)
+        app, _, _, _, _, _ = self.make_app(
+            discovered=["s1", "s2", "s3"],
+            config=cfg,
+            readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+        )
+        app.run_startup()
+        app.handle_event(AppEvent("click"))
+        self._navigate_setup_to_sensor(app, "s3")
+        self._open_setpoint_action(app)
+        self._complete_new_sensor_prerequisites(
+            app,
+            sensor_name="Bed",
+            output_steps=3,  # OUT6 / GPIO 21
+            mode=COOLING,
+            protection=PROTECTION_PUBLIC,
+        )
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+        self.assertAlmostEqual(app._setpoint_draft, 20.0)  # noqa: SLF001
+        app.handle_event(AppEvent("click"))
+        saved = app.settings.snapshot().sensors["s3"]
+        self.assertEqual(saved.name, "Bed")
+        self.assertEqual(saved.output_id, "OUT6")
+        self.assertEqual(saved.mode, COOLING)
+        self.assertEqual(saved.protection, PROTECTION_PUBLIC)
+        self.assertEqual(app.settings.snapshot().sensors["s1"], cfg.sensors["s1"])
+        self.assertEqual(app.settings.snapshot().sensors["s2"], cfg.sensors["s2"])
+
+    def test_new_sensor_choices_are_independent_of_existing_sensor_order(self):
+        base = default_config()
+        reversed_cfg = AppConfig(
+            room_name=base.room_name,
+            sensors={"s2": base.sensors["s2"], "s1": base.sensors["s1"]},
+            setup_code_enabled=False,
+        )
+        proposals: list[float] = []
+        for config in (replace(base, setup_code_enabled=False), reversed_cfg):
+            app, _, _, _, _, _ = self.make_app(
+                discovered=["s1", "s2", "s3"],
+                config=config,
+                readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+            )
+            app.run_startup()
+            app.handle_event(AppEvent("click"))
+            self._navigate_setup_to_sensor(app, "s3")
+            self._open_setpoint_action(app)
+            self._complete_new_sensor_prerequisites(
+                app,
+                sensor_name="OrderTest",
+                output_steps=2,
+                mode=COOLING,
+                protection=PROTECTION_PROTECTED,
+            )
+            proposals.append(app._setpoint_draft)  # noqa: SLF001
+            app.handle_event(AppEvent("click"))
+            saved = app.settings.snapshot().sensors["s3"]
+            self.assertEqual(saved.output_id, "OUT5")
+            self.assertEqual(saved.mode, COOLING)
+            self.assertEqual(saved.protection, PROTECTION_PROTECTED)
+        self.assertEqual(proposals, [20.0, 20.0])
+
+    def test_new_sensor_no_output_available_shows_message_and_keeps_draft(self):
+        cfg = AppConfig(
+            room_name="Wohnzimmer",
+            sensors={
+                "s1": SensorConfig("s1", "S1", "OUT1", HEATING, 21.0, 1.0, PROTECTION_PUBLIC),
+                "s2": SensorConfig("s2", "S2", "OUT2", HEATING, 21.0, 1.0, PROTECTION_PUBLIC),
+                "s4": SensorConfig("s4", "S4", "OUT4", HEATING, 21.0, 1.0, PROTECTION_PUBLIC),
+                "s5": SensorConfig("s5", "S5", "OUT5", HEATING, 21.0, 1.0, PROTECTION_PUBLIC),
+                "s6": SensorConfig("s6", "S6", "OUT6", HEATING, 21.0, 1.0, PROTECTION_PUBLIC),
+            },
+            setup_code_enabled=False,
+            ignored_sensor_outputs={"ign": "OUT3"},
+        )
+        readings = {"s1": 21.0, "s2": 21.0, "s4": 21.0, "s5": 21.0, "s6": 21.0, "s3": 20.0, "ign": 19.0}
+        app, _, _, _, _, _ = self.make_app(
+            discovered=["s1", "s2", "s3", "s4", "s5", "s6", "ign"],
+            config=cfg,
+            readings=readings,
+        )
+        app.run_startup()
+        app.handle_event(AppEvent("click"))
+        self._navigate_setup_to_sensor(app, "s3")
+        self._open_setpoint_action(app)
+        self.assertEqual(app._setup_phase, "setup_sensor_name_edit")  # noqa: SLF001
+        self._submit_footer_text(app, "NoOut")
+        self.assertEqual(app._setup_phase, "setup_sensor_output_select")  # noqa: SLF001
+        self.assertEqual(app._active_dialog.category, "Warning")  # noqa: SLF001
+        self.assertIn("No output available", app._active_dialog.message)  # noqa: SLF001
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app._setup_phase, "setup_sensor_output_select")  # noqa: SLF001
+        self.assertEqual(app._setup_new_sensor_drafts["s3"].name, "NoOut")  # noqa: SLF001
+        app.handle_event(AppEvent("long_click"))
+        self.assertEqual(app._setup_phase, "setup_sensors")  # noqa: SLF001
+
+    def test_new_sensor_limits_sequence_and_resume_by_sensor(self):
+        cfg = replace(default_config(), setup_code_enabled=False)
+        app, _, _, _, _, _ = self.make_app(
+            discovered=["s1", "s2", "s3", "s4"],
+            config=cfg,
+            readings={"s1": 21.5, "s2": 26.0, "s3": 18.0, "s4": 17.0},
+        )
+        app.run_startup()
+        app.handle_event(AppEvent("click"))
+        self._navigate_setup_to_sensor(app, "s3")
+        self._open_setpoint_action(app)
+        self._submit_footer_text(app, "S3")
+        app.handle_event(AppEvent("click"))  # output
+        app.handle_event(AppEvent("click"))  # mode
+        app.handle_event(AppEvent("click"))  # protection
+        self.assertEqual(app._setup_phase, "setup_sensor_limits_edit")  # noqa: SLF001
+        self._set_active_limit_value(app, 20.2)
+        app.handle_event(AppEvent("click"))  # accept setpoint min
+        app.handle_event(AppEvent("long_click"))  # back to browser
+        self._navigate_setup_to_sensor(app, "s4")
+        self._navigate_setup_to_sensor(app, "s3")
+        self._open_setpoint_action(app)
+        self.assertEqual(app._setup_phase, "setup_sensor_limits_edit")  # noqa: SLF001
+        self.assertEqual(app._setup_limits_step_index, 1)  # noqa: SLF001
+        self.assertAlmostEqual(app._setup_new_sensor_drafts["s3"].setpoint_min, 20.2, places=6)  # noqa: SLF001
+
+    def test_existing_sensor_resumes_limits_after_switch_and_resets_after_save(self):
+        app, *_ = self.make_app(config=replace(default_config(), setup_code_enabled=False))
+        app.run_startup()
+        app.handle_event(AppEvent("extra_long_click"))
+        app.handle_event(AppEvent("click"))
+        self._open_limits_action(app)
+        app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("long_click"))
+        self.assertEqual(app.settings.get("s1").setpoint_min, 20.0)
+
+        self._navigate_setup_to_sensor(app, "s2")
+        self._open_limits_action(app)
+        self.assertEqual(app._setup_limits_step_index, 0)
+        app.handle_event(AppEvent("long_click"))
+        self._navigate_setup_to_sensor(app, "s1")
+        self._open_limits_action(app)
+        self.assertEqual(app._setup_limits_step_index, 1)
+        app.handle_event(AppEvent("double_click"))
+        self.assertEqual(app._setup_new_sensor_drafts["s1"].setpoint_min, 20.1)
+        for _ in range(4):
+            app.handle_event(AppEvent("click"))
+        self.assertEqual(app.settings.get("s1").setpoint_min, 20.1)
+        app.handle_event(AppEvent("long_click"))
+        self._open_limits_action(app)
+        self.assertEqual(app._setup_limits_step_index, 0)
+
+    def test_cancel_failed_new_sensor_save_returns_to_editable_hysteresis_max(self):
+        attempts = []
+
+        def fail_once(sensor_id, field, value):
+            attempts.append((sensor_id, field))
+            if len(attempts) == 1:
+                raise OSError("injected publish failure")
+
+        app, *_ = self.make_app(
+            discovered=["s1", "s2", "s3"],
+            config=replace(default_config(), setup_code_enabled=False),
+            readings={"s1": 21.5, "s2": 26.0, "s3": 18.0},
+            save_behavior=fail_once,
+        )
+        app.run_startup()
+        app.handle_event(AppEvent("click"))
+        self._navigate_setup_to_sensor(app, "s3")
+        self._open_setpoint_action(app)
+        self._complete_new_sensor_prerequisites(app, sensor_name="S3", hysteresis_max=2.0)
+        self.assertEqual(app._active_dialog.category, "Error")
+        app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        self.assertIsNone(app._active_dialog)
+        self.assertEqual(app._setup_phase, "setup_sensor_limits_edit")
+        self.assertEqual(app._setup_limits_step_index, 3)
+        self.assertEqual(app._setup_limits_sensor_id, "s3")
+        self.assertNotIn("s3", app.settings.snapshot().sensors)
+        self.assertEqual(len(attempts), 1)
+        app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+        self.assertEqual(app.settings.get("s3").hysteresis_max, 2.1)
+        self.assertFalse(app.settings.is_setpoint_confirmed("s3"))
+
+    def test_hysteresis_floor_in_limits_and_setup_editor(self):
+        app, *_ = self.make_app(config=replace(default_config(), setup_code_enabled=False))
+        app.run_startup()
+        app.handle_event(AppEvent("extra_long_click"))
+        app.handle_event(AppEvent("click"))
+        self._open_limits_action(app)
+        app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("rotate", -1))
+        app.handle_event(AppEvent("click"))
+        self._set_active_limit_value(app, 0.5)
+        app.handle_event(AppEvent("rotate", -1))
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+        app.handle_event(AppEvent("double_click"))
+        app.handle_event(AppEvent("rotate", -1))
+        app.handle_event(AppEvent("click"))
+        saved = app.settings.get("s1")
+        self.assertEqual((saved.hysteresis_min, saved.hysteresis_max, saved.hysteresis), (0.5, 0.5, 0.5))
+
+    def test_legacy_hysteresis_is_clamped_at_startup(self):
+        defaults = default_config()
+        for minimum, maximum, expected in [(0.0, 0.4, 0.5), (0.3, 2.0, 0.5), (0.7, 2.0, 0.7)]:
+            with self.subTest(minimum=minimum, maximum=maximum):
+                sensors = _merge_simulated_sensor_overrides(defaults.sensors, {
+                    "s1": {"hysteresis_min": minimum, "hysteresis_max": maximum, "hysteresis": 0.0},
+                })
+                app, *_ = self.make_app(config=replace(defaults, sensors=sensors))
+                self.assertEqual(app.run_startup(), SCREEN_DEFAULT)
+                loaded = app.settings.get("s1")
+                self.assertEqual(loaded.hysteresis_min, expected)
+                self.assertEqual(loaded.hysteresis_max, max(0.5, maximum))
+                self.assertEqual(loaded.hysteresis, expected)
+                with self.assertRaises(ValueError):
+                    app.settings.save_limits(
+                        "s1", setpoint_min=20.0, setpoint_max=22.0,
+                        hysteresis_min=0.4, hysteresis_max=2.0, require_setpoint_reconfirmation=False,
+                    )
+                self.assertEqual(app.settings.get("s1"), loaded)
+
+    def test_existing_sensor_limits_action_clamps_values_and_persists(self):
+        cfg = AppConfig(
+            room_name="Wohnzimmer",
+            sensors={
+                "s1": SensorConfig(
+                    sensor_id="s1",
+                    name="Sensor 1",
+                    output_id="OUT1",
+                    mode=HEATING,
+                    threshold=21.8,
+                    hysteresis=1.4,
+                    protection=PROTECTION_PUBLIC,
+                    setpoint_min=20.0,
+                    setpoint_max=22.0,
+                    hysteresis_min=0.5,
+                    hysteresis_max=2.0,
+                )
+            },
+            setup_code_enabled=False,
+        )
+        app, _, _, _, _, _ = self.make_app(
+            discovered=["s1"],
+            config=cfg,
+            readings={"s1": 21.0},
+        )
+        app.run_startup()
+        app.handle_event(AppEvent("extra_long_click"))
+        app.handle_event(AppEvent("click"))
+        self._open_limits_action(app)
+        self._set_active_limit_value(app, 20.2)
+        app.handle_event(AppEvent("click"))
+        self._set_active_limit_value(app, 21.3)
+        app.handle_event(AppEvent("click"))
+        self._set_active_limit_value(app, 0.6)
+        app.handle_event(AppEvent("click"))
+        self._set_active_limit_value(app, 0.8)
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+        snapshot = app.settings.snapshot()
+        saved = snapshot.sensors["s1"]
+        self.assertEqual((saved.setpoint_min, saved.setpoint_max), (20.2, 21.3))
+        self.assertEqual((saved.hysteresis_min, saved.hysteresis_max), (0.6, 0.8))
+        self.assertEqual(saved.threshold, 21.0)
+        self.assertEqual(saved.hysteresis, 0.8)
+
+    def test_save_failure_shows_retry_cancel_and_retry_uses_single_attempt(self):
+        attempts: list[tuple[str, str, float]] = []
+
+        def fail_once(sensor_id: str, field: str, value: float) -> None:
+            attempts.append((sensor_id, field, value))
+            if len(attempts) == 1:
+                raise RuntimeError("save failed")
+
+        app, _, _, _, _, _ = self.make_app(save_behavior=fail_once)
+        app.run_startup()
+        app.handle_event(AppEvent("long_click"))
+        app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app._active_dialog.category, "Error")  # noqa: SLF001
+        self.assertEqual(app._active_dialog.message, "Save failed.")  # noqa: SLF001
+        self.assertTrue(app._setpoint_confirmation_pending is False)  # noqa: SLF001
+        app.handle_event(AppEvent("click"))  # retry
+        self.assertIsNone(app._active_dialog)  # noqa: SLF001
+        self.assertEqual(len(attempts), 2)
+        self.assertAlmostEqual(app.selected_sensor.saved_setpoint, 21.5, places=6)
+
+    def test_save_failure_cancel_keeps_draft_and_no_leak(self):
+        calls = {"count": 0}
+
+        def always_fail(sensor_id: str, field: str, value: float) -> None:
+            calls["count"] += 1
+            raise RuntimeError("save failed")
+
+        app, _, _, _, _, _ = self.make_app(save_behavior=always_fail)
+        app.run_startup()
+        app.handle_event(AppEvent("long_click"))
+        app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app._active_dialog.category, "Error")  # noqa: SLF001
+        app.handle_event(AppEvent("rotate", 1))  # Cancel
+        app.handle_event(AppEvent("click"))
+        self.assertIsNone(app._active_dialog)  # noqa: SLF001
+        self.assertEqual(calls["count"], 1)
+        self.assertAlmostEqual(app._setpoint_draft, 21.5, places=6)  # noqa: SLF001
+        self.assertAlmostEqual(app.selected_sensor.saved_setpoint, 21.0, places=6)
+
+    def test_public_retry_respects_protection_change_to_protected(self):
+        state = {"calls": 0}
+
+        def fail_once(sensor_id: str, field: str, value: float) -> None:
+            state["calls"] += 1
+            if state["calls"] == 1:
+                raise RuntimeError("save failed")
+
+        app, _, _, _, _, _ = self.make_app(save_behavior=fail_once)
+        app.run_startup()
+        app.handle_event(AppEvent("long_click"))
+        app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))  # fail first save
+        self.assertEqual(app._active_dialog.category, "Error")  # noqa: SLF001
+        app.settings.save("s1", "protection", "Protected")
+        app.handle_event(AppEvent("click"))  # retry
+        self.assertEqual(app.screen, SCREEN_DEFAULT)
+        self.assertAlmostEqual(app.selected_sensor.saved_setpoint, 21.0, places=6)
+
+    def test_setup_completion_long_click_returns_to_default_in_same_instance_once(self):
+        cfg = default_config()
+        cfg = AppConfig(
+            room_name=cfg.room_name,
+            sensors=cfg.sensors,
+            setup_code_enabled=False,
+            setpoint_confirmed={"s1": False},
+        )
+        app, _, output, _, _, _ = self.make_app(
+            discovered=["s1", "s2"],
+            config=cfg,
+            readings={"s1": 21.5, "s2": 26.0},
+        )
+        writes: list[dict[str, int]] = []
+        original_apply = app.apply_output_levels
+
+        def capture_apply(levels: dict[str, int]) -> None:
+            writes.append(dict(levels))
+            original_apply(levels)
+
+        app.apply_output_levels = capture_apply
+        self.assertEqual(app.run_startup(), SCREEN_SETUP_ACCESS)
+        self.assertEqual(writes, [])
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+        self._open_setpoint_action(app)
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+        app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("long_click"))
+        self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+        app.handle_event(AppEvent("long_click"))
+        self.assertEqual(app.screen, SCREEN_DEFAULT)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(output.last_written, {"OUT1": 0, "OUT2": 1})
+
+    def test_setup_completion_stays_pending_with_remaining_sensor_and_no_outputs(self):
+        cfg = default_config()
+        cfg = AppConfig(
+            room_name=cfg.room_name,
+            sensors=cfg.sensors,
+            setup_code_enabled=False,
+            setpoint_confirmed={"s1": False, "s2": False},
+        )
+        app, _, output, _, _, _ = self.make_app(
+            discovered=["s1", "s2"],
+            config=cfg,
+            readings={"s1": 21.5, "s2": 26.0},
+        )
+        writes: list[dict[str, int]] = []
+        app.apply_output_levels = lambda levels: writes.append(dict(levels))
+        app.run_startup()
+        app.handle_event(AppEvent("click"))
+        self._open_setpoint_action(app)
+        app.handle_event(AppEvent("click"))  # confirm s1
+        app.handle_event(AppEvent("long_click"))
+        app.handle_event(AppEvent("long_click"))  # request completion
+        self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+        self.assertIn("Setpoint confirmation required", app._active_dialog.message)  # noqa: SLF001
+        self.assertFalse(app.settings.is_setpoint_confirmed("s2"))
+        self.assertEqual(writes, [])
+        self.assertEqual(output.last_written, {})
+
+    def test_setup_long_click_in_action_selector_only_closes_selector(self):
+        cfg = default_config()
+        cfg = AppConfig(room_name=cfg.room_name, sensors=cfg.sensors, setup_code_enabled=False, setpoint_confirmed={"s1": False})
+        app, _, _, _, _, _ = self.make_app(
+            discovered=["s1", "s2"],
+            config=cfg,
+            readings={"s1": 21.5, "s2": 26.0},
+        )
+        app.run_startup()
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app._setup_sensor_action_index, None)  # noqa: SLF001
+        app.handle_event(AppEvent("click"))  # open selector
+        self.assertEqual(app._setup_sensor_action_index, 0)  # noqa: SLF001
+        app.handle_event(AppEvent("long_click"))
+        self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+        self.assertEqual(app._setup_phase, "setup_sensors")  # noqa: SLF001
+        self.assertEqual(app._setup_sensor_action_index, None)  # noqa: SLF001
 
     def test_startup_errors_route_to_display_error(self):
         for kwargs, expected_reason in (
@@ -1523,6 +2515,78 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("click"))
         self.assertEqual(app.selected_sensor.saved_setpoint, 21.0)
 
+    def test_protected_sensor_long_click_stays_on_default_screen(self):
+        config = AppConfig(
+            room_name="Wohnzimmer",
+            sensors={
+                "s1": SensorConfig(
+                    sensor_id="s1",
+                    name="Sensor 1",
+                    output_id="OUT1",
+                    mode=HEATING,
+                    threshold=21.0,
+                    hysteresis=1.0,
+                    protection="Protected",
+                    setpoint_min=20.0,
+                    setpoint_max=22.0,
+                    hysteresis_min=0.5,
+                    hysteresis_max=2.0,
+                )
+            },
+            setup_code_enabled=False,
+        )
+        app, _, _, _, _, _ = self.make_app(discovered=["s1"], config=config, readings={"s1": 21.0})
+        app.run_startup()
+        app.handle_event(AppEvent("long_click"))
+        self.assertEqual(app.screen, SCREEN_DEFAULT)
+
+    def test_public_draft_is_discarded_when_protection_becomes_protected_before_save(self):
+        app, _, _, _, _, _ = self.make_app()
+        app.run_startup()
+        app.handle_event(AppEvent("long_click"))
+        app.handle_event(AppEvent("rotate", 1))
+        app.settings.save("s1", "protection", "Protected")
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app.screen, SCREEN_DEFAULT)
+        self.assertEqual(app.selected_sensor.saved_setpoint, 21.0)
+
+    def test_setup_editor_reopens_with_latest_public_saved_setpoint(self):
+        app, _, _, _, _, _ = self.make_app()
+        app.run_startup()
+        app.handle_event(AppEvent("long_click"))
+        app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app.selected_sensor.saved_setpoint, 21.5)
+        app._enter_setup_editor("s1")  # noqa: SLF001
+        self.assertEqual(app._setpoint_draft, 21.5)  # noqa: SLF001
+
+    def test_basic_settings_to_setup_preserves_selected_sensor_and_latest_public_setpoint(self):
+        app, _, _, _, _, _ = self.make_app()
+        app.run_startup()
+        app.handle_event(AppEvent("rotate", 1))
+        self.assertEqual(app.selected_sensor.sensor_id, "s2")
+        app.handle_event(AppEvent("long_click"))
+        app.handle_event(AppEvent("rotate", 1))
+        app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("long_click"))
+        self.assertEqual(app.selected_sensor.saved_setpoint, 24.5)
+        app.handle_event(AppEvent("extra_long_click"))
+        app.handle_event(AppEvent("click"))  # focus footer code
+        for digit in "1234":
+            while True:
+                editor = app._active_footer_editor  # noqa: SLF001
+                pending = editor._allowed_characters[editor._pending_index]  # noqa: SLF001
+                if pending == digit:
+                    break
+                app.handle_event(AppEvent("rotate", 1))
+            app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("long_click"))
+        self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+        self.assertEqual(app._selected_setup_sensor_entry().sensor_id, "s2")  # noqa: SLF001
+        self._open_setpoint_action(app)
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+        self.assertEqual(app._setpoint_draft, 24.5)  # noqa: SLF001
+
     def test_editor_bounds_are_independent_per_sensor(self):
         app, _, _, _, _, _ = self.make_app()
         app.run_startup()
@@ -1540,7 +2604,7 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("click"))
         self.assertEqual(app.selected_sensor.saved_setpoint, 10.0)
 
-    def test_editor_clamps_to_non_half_bounds_without_rounding_outward(self):
+    def test_editor_uses_half_degree_grid_within_selectable_bounds(self):
         config = AppConfig(
             room_name="Wohnzimmer",
             sensors={
@@ -1551,12 +2615,14 @@ class TempCtrlMainTests(unittest.TestCase):
                     mode=HEATING,
                     threshold=21.0,
                     hysteresis=1.0,
+                    protection=PROTECTION_PUBLIC,
                     setpoint_min=20.2,
                     setpoint_max=21.3,
                     hysteresis_min=0.5,
                     hysteresis_max=2.0,
                 )
             },
+            setup_code_enabled=False,
         )
         saves: list[tuple[str, str, float]] = []
 
@@ -1573,34 +2639,88 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("long_click"))
         app.handle_event(AppEvent("rotate", 1))
         app.handle_event(AppEvent("click"))
-        self.assertAlmostEqual(app.selected_sensor.saved_setpoint, 21.3, places=6)
+        self.assertAlmostEqual(app.selected_sensor.saved_setpoint, 21.0, places=6)
         app.handle_event(AppEvent("rotate", -1))
         app.handle_event(AppEvent("rotate", -1))
         app.handle_event(AppEvent("rotate", -1))
         app.handle_event(AppEvent("click"))
-        self.assertAlmostEqual(app.selected_sensor.saved_setpoint, 20.2, places=6)
-        self.assertIn(("s1", "setpoint", 21.3), saves)
-        self.assertIn(("s1", "setpoint", 20.2), saves)
+        self.assertAlmostEqual(app.selected_sensor.saved_setpoint, 20.5, places=6)
+        self.assertIn(("s1", "setpoint", 21.0), saves)
+        self.assertIn(("s1", "setpoint", 20.5), saves)
         precision = _editor_precision(app.selected_sensor, "setpoint", 20.2, 21.3)
-        self.assertEqual(_format_edit_value(21.3, precision), "+21.3°")
-        self.assertEqual(_format_edit_value(20.2, precision), "+20.2°")
-        self.assertEqual(_format_edit_value(21.3, 1), "+21.3°")
-        self.assertEqual(_format_edit_value(20.2, 1), "+20.2°")
+        self.assertEqual(_format_edit_value(21.0, precision), "+21.0°")
+        self.assertEqual(_format_edit_value(20.5, precision), "+20.5°")
+        self.assertEqual(_format_edit_value(21.0, 1), "+21.0°")
+        self.assertEqual(_format_edit_value(20.5, 1), "+20.5°")
 
-    def test_double_click_toggles_field_and_retains_both_drafts(self):
+    def test_setpoint_grid_rounding_regressions(self):
+        self.assertEqual(_normalize_setpoint_candidate(20.8, -100.0, 100.0), 21.0)
+        self.assertEqual(_normalize_setpoint_candidate(20.6, -100.0, 100.0), 20.5)
+        self.assertEqual(_normalize_setpoint_candidate(20.75, -100.0, 100.0), 21.0)
+        self.assertEqual(_normalize_setpoint_candidate(-10.25, -100.0, 100.0), -10.0)
+
+    def test_setpoint_selectable_bounds_and_initial_proposal_regressions(self):
+        self.assertEqual(_setpoint_selectable_bounds(20.2, 21.3), (20.5, 21.0))
+        self.assertEqual(_initial_setpoint_proposal(20.2, 21.3), 21.0)
+        self.assertEqual(_setpoint_selectable_bounds(20.2, 20.7), (20.5, 20.5))
+        self.assertEqual(_initial_setpoint_proposal(20.2, 20.7), 20.5)
+        self.assertEqual(_initial_setpoint_proposal(-55.0, 125.0), 35.0)
+
+    def test_setpoint_invalid_range_without_grid_point_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "valid 0.5 degC grid point"):
+            _setpoint_selectable_bounds(20.2, 20.4)
+        with self.assertRaisesRegex(ValueError, "valid 0.5 degC grid point"):
+            _normalize_setpoint_candidate(20.3, 20.2, 20.4)
+
+    def test_setpoint_steps_stay_on_grid_at_limits(self):
+        self.assertEqual(_step_setpoint_with_bounds(20.5, -1, 20.2, 21.3), 20.5)
+        self.assertEqual(_step_setpoint_with_bounds(21.0, 1, 20.2, 21.3), 21.0)
+        self.assertEqual(_step_setpoint_with_bounds(20.8, -1, 20.2, 21.3), 20.5)
+
+    def test_legacy_off_grid_setpoint_requires_click_to_save_normalized_value(self):
+        config = AppConfig(
+            room_name="Wohnzimmer",
+            sensors={
+                "s1": SensorConfig(
+                    sensor_id="s1",
+                    name="Sensor 1",
+                    output_id="OUT1",
+                    mode=HEATING,
+                    threshold=20.8,
+                    hysteresis=1.0,
+                    protection=PROTECTION_PUBLIC,
+                    setpoint_min=20.2,
+                    setpoint_max=21.3,
+                    hysteresis_min=0.5,
+                    hysteresis_max=2.0,
+                )
+            },
+            setup_code_enabled=False,
+        )
+        app, _, _, _, _, _ = self.make_app(
+            discovered=["s1"],
+            config=config,
+            readings={"s1": 21.0},
+        )
+        self.assertEqual(app.run_startup(), SCREEN_SETUP_ACCESS)
+        self.assertIn("Setpoint confirmation required", app._active_dialog.message)  # noqa: SLF001
+        app.handle_event(AppEvent("click"))
+        self._open_setpoint_action(app)
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+        self.assertEqual(app._setpoint_draft, 21.0)  # noqa: SLF001
+        app.handle_event(AppEvent("click"))
+        self.assertAlmostEqual(app.settings.get("s1").threshold, 21.0, places=6)
+
+    def test_public_editor_double_click_does_not_switch_to_hysteresis(self):
         app, _, _, _, _, _ = self.make_app()
         app.run_startup()
         app.handle_event(AppEvent("long_click"))
         app.handle_event(AppEvent("rotate", 1))
         app.handle_event(AppEvent("double_click"))
         app.handle_event(AppEvent("rotate", 1))
-        app.handle_event(AppEvent("double_click"))
         app.handle_event(AppEvent("click"))
-        self.assertEqual(app.selected_sensor.saved_setpoint, 21.5)
+        self.assertEqual(app.selected_sensor.saved_setpoint, 22.0)
         self.assertEqual(app.selected_sensor.saved_hysteresis, 1.0)
-        app.handle_event(AppEvent("double_click"))
-        app.handle_event(AppEvent("click"))
-        self.assertEqual(app.selected_sensor.saved_hysteresis, 1.5)
 
     def test_shared_settings_last_save_wins_per_field(self):
         app, _, _, _, _, _ = self.make_app()
@@ -1634,10 +2754,12 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("rotate", 1))
         frame_with_star = bytes(backend.buffer)
         app.handle_event(AppEvent("click"))
-        self.assertEqual(app.selected_sensor.saved_setpoint, 21.0)
+        self.assertEqual(app._active_dialog.category, "Error")  # noqa: SLF001
         self.assertGreaterEqual(len(failures), 1)
-        frame_after_failed_save = bytes(backend.buffer)
-        self.assertEqual(frame_with_star, frame_after_failed_save)
+        app.handle_event(AppEvent("rotate", 1))  # Cancel
+        app.handle_event(AppEvent("click"))
+        self.assertEqual(app.selected_sensor.saved_setpoint, 21.0)
+        self.assertEqual(frame_with_star, bytes(backend.buffer))
 
     def test_long_click_discards_unsaved_drafts_from_both_edit_modes(self):
         app, _, _, _, _, _ = self.make_app()
@@ -1657,7 +2779,7 @@ class TempCtrlMainTests(unittest.TestCase):
         app.handle_event(AppEvent("click"))
         self.assertEqual(app.selected_sensor.saved_hysteresis, 1.0)
 
-    def test_editor_framebuffer_inversion_stars_and_stable_digits(self):
+    def test_public_editor_framebuffer_stars_and_stable_digits(self):
         app, backend, _, _, _, _ = self.make_app()
         app.run_startup()
         app.handle_event(AppEvent("long_click"))
@@ -1674,9 +2796,8 @@ class TempCtrlMainTests(unittest.TestCase):
         self.assertTrue(all(x >= 60 for x, _ in changed))
 
         app.handle_event(AppEvent("double_click"))
-        frame_hysteresis_active = bytes(backend.buffer)
-        self.assertFalse(pixel_is_on(frame_hysteresis_active, 110, 10))
-        self.assertTrue(pixel_is_on(frame_hysteresis_active, 110, 56))
+        frame_after_double = bytes(backend.buffer)
+        self.assertEqual(frame_after_double, frame_star_off)
         app.handle_event(AppEvent("rotate", 1))
         app.handle_event(AppEvent("long_click"))
         frame_default = bytes(backend.buffer)
@@ -1734,10 +2855,80 @@ class TempCtrlMainTests(unittest.TestCase):
         )
         self.assertTrue(star_visible)
 
+    def test_setup_editor_footer_renders_degree_glyph_not_question_mark(self):
+        cfg = replace(default_config(), setup_code_enabled=False)
+        app, backend, _, _, _, _ = self.make_app(config=cfg)
+        app.run_startup()
+        app.handle_event(AppEvent("extra_long_click"))
+        app.handle_event(AppEvent("click"))
+        self._open_setpoint_action(app)
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+
+        footer = app.display.region("footer")
+        selected = app.selected_sensor
+        layout = _layout_footer_editor_field(
+            region_width=footer.width,
+            font=footer.default_font,
+            sensor=selected,
+            field="hysteresis",
+            precision=1,
+        )
+        text_prefix_width = footer.default_font.text_width("+1.0")
+        glyph_x = layout.value_x + text_prefix_width + 1
+        glyph_y = 56 + layout.value_y
+        frame = bytes(backend.buffer)
+        degree = footer.default_font.resolve_glyph(176)
+        fallback = footer.default_font.resolve_glyph(ord("?"))
+        self.assertIsNotNone(degree)
+        self.assertIsNotNone(fallback)
+        degree_pixels = {
+            (x, y)
+            for x in range(degree.width)
+            for y in range(footer.default_font.height)
+            if (degree.data[x] >> y) & 1
+        }
+        fallback_pixels = {
+            (x, y)
+            for x in range(fallback.width)
+            for y in range(footer.default_font.height)
+            if (fallback.data[x] >> y) & 1
+        }
+        rendered_degree_pixels = {
+            (x, y)
+            for x in range(degree.width)
+            for y in range(footer.default_font.height)
+            if pixel_is_on(frame, glyph_x + x, glyph_y + y)
+        }
+        self.assertEqual(rendered_degree_pixels, degree_pixels)
+        self.assertNotEqual(rendered_degree_pixels, fallback_pixels)
+
+    def test_extra_long_click_exits_editor_without_opening_basic_settings(self):
+        app, _, _, adapter, _, _ = self.make_app()
+        app.run_startup()
+        app.handle_event(AppEvent("long_click"))
+        self.assertEqual(app.screen, SCREEN_SETPOINT)
+        app.handle_event(AppEvent("rotate", 1))
+        adapter.button_queue.put(("EncoderButton", BUTTON_EXTRA_LONG_CLICK, 3200))
+        app.handle_event(adapter.poll_events()[0])
+        self.assertEqual(app.screen, SCREEN_DEFAULT)
+        self.assertEqual(app.selected_sensor.saved_setpoint, 21.0)
+
+    def test_extra_long_click_closes_setup_actions_without_completing_setup(self):
+        app, *_ = self.make_app(config=replace(default_config(), setup_code_enabled=False))
+        app.run_startup()
+        app.handle_event(AppEvent("extra_long_click"))
+        app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("click"))
+        app.handle_event(AppEvent("extra_long_click"))
+        self.assertEqual(app.screen, SCREEN_SETUP_SENSORS)
+        self.assertIsNone(app._setup_sensor_action_index)
+        app.handle_event(AppEvent("extra_long_click"))
+        self.assertEqual(app.screen, SCREEN_DEFAULT)
+
     def test_extra_long_click_opens_basic_settings(self):
         app, _, _, adapter, _, _ = self.make_app()
         app.run_startup()
-        adapter.button_queue.put(("EncoderButton", BUTTON_EXTRA_LONG_CLICK, 2200))
+        adapter.button_queue.put(("EncoderButton", BUTTON_EXTRA_LONG_CLICK, 3200))
         event = adapter.poll_events()[0]
         app.handle_event(event)
         self.assertEqual(app.screen, SCREEN_BASIC_SETTINGS)

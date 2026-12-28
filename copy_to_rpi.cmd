@@ -19,7 +19,8 @@ where robocopy.exe >nul 2>nul || goto missing
 rem SCP has no exclude option. Prepare a local copy before touching the Pi.
 set "stage=%TEMP%\TempCtrl-copy-%RANDOM%-%RANDOM%"
 mkdir "%stage%" || exit /b 1
-robocopy "%~dp0." "%stage%\TempCtrl" /E /XJ /R:1 /W:1 /XD .git .venv .idea __pycache__ /XF .git *.pyc *.pyo /NFL /NDL /NJH /NJS /NP
+rem Device settings live outside the release. Never stage a local copy or simulation settings.
+robocopy "%~dp0." "%stage%\TempCtrl" /E /XJ /R:1 /W:1 /XD sim_config .git .venv .idea __pycache__ /XF tempctrl_app_setup.yaml .git *.pyc *.pyo /NFL /NDL /NJH /NJS /NP
 if errorlevel 8 goto failed
 
 if /i "%~1"=="-b" goto backup
@@ -35,6 +36,7 @@ if errorlevel 1 goto failed
 scp.exe -r "%stage%\TempCtrl" "%rpi%:%parent%/"
 if errorlevel 1 goto failed
 echo Kopiert nach %rpi%:%target%
+echo Geraeteeinstellungen bleiben in ~/.config/TempCtrl/tempctrl_app_setup.yaml auf dem Pi.
 set "result=0"
 goto cleanup
 

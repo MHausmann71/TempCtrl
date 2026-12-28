@@ -1,0 +1,3 @@
+# Virtual GPIO26 idles LOW in the Windows scenarios.
+button:
+  active_high: true

@@ -9,6 +9,7 @@ from collections.abc import Sequence
 
 from tempctrl.tctrlmain import (
     AppConfig,
+    QueueInputAdapter,
     SensorConfig,
     TempCtrlApp,
     build_display,
@@ -21,16 +22,17 @@ from tempctrl.tctrlmain import (
 logger = logging.getLogger(__name__)
 
 
-def build_demo_app(*, zoom: int = 8) -> TempCtrlApp:
+def build_demo_app(*, zoom: int = 8, input_adapter: QueueInputAdapter | None = None, backend=None) -> TempCtrlApp:
     start = time.monotonic()
     sensors = {
         "28-000001": SensorConfig(
             sensor_id="28-000001",
-            name="Wohnzimmer",
+            name="Living Room",
             output_id="OUT1",
             mode=HEATING,
             threshold=21.0,
             hysteresis=1.0,
+            protection="Public",
         ),
         "28-000002": SensorConfig(
             sensor_id="28-000002",
@@ -42,7 +44,7 @@ def build_demo_app(*, zoom: int = 8) -> TempCtrlApp:
         ),
         "28-000099": SensorConfig(
             sensor_id="28-000099",
-            name="Nicht da",
+            name="Unavailable",
             output_id="OUT4",
             mode=HEATING,
             threshold=20.0,
@@ -50,7 +52,7 @@ def build_demo_app(*, zoom: int = 8) -> TempCtrlApp:
         ),
         "ign": SensorConfig(
             sensor_id="ign",
-            name="Ignoriert",
+            name="Ignored",
             output_id="OUT3",
             mode=HEATING,
             threshold=20.0,
@@ -90,8 +92,8 @@ def build_demo_app(*, zoom: int = 8) -> TempCtrlApp:
         return stable.get(sensor_id)
 
     return TempCtrlApp(
-        display=build_display(zoom=zoom),
-        input_adapter=make_hardware_input_adapter(),
+        display=build_display(zoom=zoom, backend=backend),
+        input_adapter=input_adapter if input_adapter is not None else make_hardware_input_adapter(),
         discover_sensor_ids=discover_sensor_ids,
         load_config=load_config,
         read_initial_values=read_initial_values,
@@ -108,7 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO))
     app = build_demo_app(zoom=args.zoom)
-    logger.info("Startup warning appears first; click OK to enter S.Config.")
+    logger.info("Startup warning appears first; click OK to enter S.Config; long-click in browse requests completion.")
     try:
         app.run(runtime_seconds=args.runtime_seconds)
     except KeyboardInterrupt:

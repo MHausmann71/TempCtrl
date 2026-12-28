@@ -5,3 +5,19 @@ outputs:
   OUT4: {type: gpio, gpio: 16}
   OUT5: {type: gpio, gpio: 20}
   OUT6: {type: gpio, gpio: 21}
+
+rotary:
+  a: GPIO13
+  b: GPIO19
+
+button:
+  gpio: GPIO26
+  active_high: false
+  scan_rate_ms: 5
+  debounce_ms: 30
+  doubleclick_ms: 500
+  longclick_ms: 1000
+  extralongclick_ms: 3000
+
+display:
+  i2c_bus: /dev/i2c-1
